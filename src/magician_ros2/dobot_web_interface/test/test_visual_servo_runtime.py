@@ -1,5 +1,5 @@
 from concurrent.futures import Future
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 import threading
@@ -22,9 +22,11 @@ def detection(stamp=10., depth=250.):
 
 
 @pytest.fixture
-def runtime(tmp_path):
+def runtime(tmp_path, monkeypatch):
+    monkeypatch.setenv('MAGICIAN_TOOL', 'suction_cup')
     n = SimpleNamespace(_goal_lock=threading.RLock(), _integration_lock=threading.RLock(),
         _control_lock=threading.RLock(), _vision_lock=threading.RLock(),
+        _motion_admission_lock=threading.Lock(),
         _latest_tcp_pose=[220., 0., 160., 0.], _latest_joints_deg=[0., 30., 30., 0.],
         _latest_tcp_pose_time=time.monotonic(), _latest_joints_time=time.monotonic(),
         _active_goal_handle=None, _homing_confirmed=True, _alarm_codes=[],
@@ -220,3 +222,126 @@ def test_shutdown_cancels_and_waits_for_worker_before_ros_teardown(runtime):
     runtime.worker.join.assert_called_once()
     assert runtime.uncertain_motion
     assert runtime.node._control_snapshot()['state'] == 'FAULT'
+
+
+def configure_center(runtime, *, allow_rgb_only=True):
+    runtime.config = replace(runtime.config, center_commissioned=True,
+                             center_evidence='test fixture',
+                             center_observation_pose_mm=runtime.node._latest_tcp_pose.copy(),
+                             center_allow_rgb_only=allow_rgb_only,
+                             center_stop_margin_mm=1., center_stop_settle_sec=.1)
+    runtime.node.tcp_pose_topic = 'dobot_pose_raw'
+    runtime.node._latest_tcp_pose_source = runtime.node.tcp_pose_topic
+    runtime.stamped_xyz = (np.array(runtime.node._latest_tcp_pose[:3]), 10., 'magician_base_link')
+    runtime.joint_stamp = 10.
+    runtime.node.get_parameter = lambda _: SimpleNamespace(value=False)
+    runtime.center_packet = dict(rgb_stamp=10., rgb_frame_id='rgb_optical',
+                                 image_size=[640, 480], detections=detection()['detections'])
+    runtime.center_frames.append(runtime.center_packet)
+    runtime.center_received = time.monotonic()
+
+    def no_depth(*args, **kwargs):
+        return runtime.center_packet
+    runtime._with_depth = no_depth
+    return dict(CONFIRM, point=[320, 240], rgb_stamp=10.)
+
+
+def test_center_admission_uses_rgb_without_depth_after_commissioning(runtime, monkeypatch):
+    payload = configure_center(runtime)
+    thread = Mock()
+    monkeypatch.setattr('dobot_web_interface.visual_servo_runtime.threading.Thread', Mock(return_value=thread))
+    assert runtime.start_center(payload)['accepted']
+    assert runtime.centering
+    thread.start.assert_called_once()
+    runtime.node.ptp_action.send_goal_async.assert_not_called()
+
+
+def test_center_depth_unavailable_without_rgb_only_authorization(runtime):
+    payload = configure_center(runtime, allow_rgb_only=False)
+    with pytest.raises(SafeStop, match='registered target depth'):
+        runtime.start_center(payload)
+    runtime.node.ptp_action.send_goal_async.assert_not_called()
+
+
+def test_center_commissioning_does_not_authorize_legacy_z_approach(runtime):
+    configure_center(runtime)
+    with pytest.raises(SafeStop, match='XY Auto Center only'):
+        runtime.enable(CONFIRM)
+
+
+def test_center_refuses_simulation_clock(runtime):
+    payload = configure_center(runtime)
+    runtime.node.get_parameter = lambda _: SimpleNamespace(value=True)
+    with pytest.raises(SafeStop, match='hardware clock'):
+        runtime.start_center(payload)
+    runtime.node.ptp_action.send_goal_async.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', ['raw', 'stamped', 'alarm', 'camera', 'validator'])
+def test_center_disconnected_or_stale_feedback_blocks_admission(runtime, failure):
+    payload = configure_center(runtime)
+    if failure == 'raw':
+        runtime.node._latest_tcp_pose_time = 0.
+    if failure == 'stamped':
+        runtime.stamped_xyz = None
+    if failure == 'alarm':
+        runtime.node._alarm_codes = [3]
+    if failure == 'camera':
+        runtime.center_received = 0.
+    if failure == 'validator':
+        runtime.validator.service_is_ready.return_value = False
+    with pytest.raises(SafeStop):
+        runtime.start_center(payload)
+    runtime.node.ptp_action.send_goal_async.assert_not_called()
+
+
+@pytest.mark.parametrize('outcome', ['success', 'rejected', 'timeout', 'target_lost', 'stop'])
+def test_center_action_results_and_stop(runtime, outcome):
+    from dobot_vision_yolo.auto_center import AutoCenter, CenterStop
+    target = prepare_motion(runtime)
+    configure_center(runtime)
+    runtime.centering = True
+    runtime.controller = AutoCenter(runtime.config, runtime)
+    runtime.controller.anchor = runtime.validated_start.copy()
+    runtime.tracker = TargetTracker(runtime.config, centering=True)
+    runtime.config = replace(runtime.config, motion_timeout_sec=.06)
+    settled = Mock(return_value=10.25)
+    runtime.wait_settled = settled
+    terminal = Future()
+    if outcome == 'success':
+        terminal.set_result(SimpleNamespace(status=4))
+    handle = Mock(accepted=outcome != 'rejected', get_result_async=Mock(return_value=terminal))
+    response = Future()
+    response.set_result(handle)
+    runtime.node.ptp_action.send_goal_async.return_value = response
+    runtime.node._wait_for_future = lambda *_: handle
+
+    def cancel():
+        if outcome != 'timeout' and not terminal.done():
+            terminal.set_result(SimpleNamespace(status=5))
+    handle.cancel_goal_async.side_effect = cancel
+
+    health = runtime.health
+
+    def health_during_motion(*, allow_motion=False):
+        if allow_motion and outcome == 'target_lost':
+            raise CenterStop('TARGET_LOST', 'Target lost mid-move')
+        if allow_motion and outcome == 'stop':
+            runtime.stop()
+        return health(allow_motion=allow_motion)
+
+    runtime.health = health_during_motion
+    if outcome == 'success':
+        assert runtime.move(target, .1, .1) == 10.25
+        goal = runtime.node.ptp_action.send_goal_async.call_args.args[0]
+        assert goal.motion_type == 2
+        assert list(goal.target_pose) == target.tolist()
+        assert goal.velocity_ratio == goal.acceleration_ratio == .1
+        settled.assert_called_once_with(after_result=True, stopping=False)
+    else:
+        with pytest.raises(SafeStop):
+            runtime.move(target, .1, .1)
+    assert runtime.uncertain_motion == (outcome == 'timeout')
+    if outcome in ('target_lost', 'stop'):
+        handle.cancel_goal_async.assert_called()
+        settled.assert_called_once_with(after_result=True, stopping=True)

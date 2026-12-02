@@ -16,6 +16,9 @@
   <exec_depend>dobot_calibration</exec_depend>
   <exec_depend>orbbec_camera</exec_depend>
   <depend>sensor_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>rcl_interfaces</depend>
+  <exec_depend>orbbec_camera_msgs</exec_depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
   <depend>cv_bridge</depend>

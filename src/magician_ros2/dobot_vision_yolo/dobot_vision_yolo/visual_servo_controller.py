@@ -56,6 +56,13 @@ class ServoConfig:
     assembly_radius_mm: float = 0.0
     clearance_mm: float = 10.0
     geometry_confirmed: bool = False
+    center_commissioned: bool = False
+    center_evidence: str = ''
+    center_target_class: str = 'all'
+    center_observation_pose_mm: list = field(default_factory=list)
+    center_allow_rgb_only: bool = False
+    center_stop_margin_mm: float = 0.0
+    center_stop_settle_sec: float = 0.0
 
     def __post_init__(self):
         if self.mode != 'eye_in_hand' or self.controller != 'adaptive_ibvs' or self.calibration_required:
@@ -88,16 +95,19 @@ class ServoConfig:
     def load(cls, path):
         return cls(**yaml.safe_load(Path(path).read_text())['visual_servo'])
 
-    def check_geometry(self, start, target):
+    def check_geometry(self, start, target, *, centering=False):
         lo, hi = np.asarray(self.free_volume_min_mm), np.asarray(self.free_volume_max_mm)
         radius = self.assembly_radius_mm + self.clearance_mm
+        if centering:
+            radius += self.center_stop_margin_mm
         if (self.geometry_confirmed is not True or self.assembly_radius_mm <= 0
                 or lo.shape != (3,) or hi.shape != (3,)
                 or not np.isfinite(np.r_[lo, hi]).all()
                 or np.any(lo + radius >= hi - radius)):
             raise SafeStop('Surveyed free volume and camera/tool envelope are not confirmed')
         # Optical center may be anywhere inside the TCP-centered assembly sphere.
-        if self.stop_depth_mm <= 2 * self.assembly_radius_mm + self.clearance_mm + self.max_step_mm:
+        if self.stop_depth_mm <= 2 * self.assembly_radius_mm + (
+                radius - self.assembly_radius_mm) + self.max_step_mm:
             raise SafeStop('Stop depth does not cover the camera/tool envelope')
         for pose in (start, target):
             pose = np.asarray(pose, dtype=float)
@@ -117,50 +127,76 @@ class Observation:
     depth_stamp: float
     confidence: float
     bbox: list
+    sequence: int | None = None
 
 
 class TargetTracker:
     """Associate by image geometry, never per-frame detector index; fail on ambiguity."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, centering=False):
         self.config = config
+        self.centering = centering
         self.previous = None
         self.stamps = (0., 0.)
         self.source = None
+        self.locked_class = None
 
-    def select(self, packet, now_ros, after_stamp=0.):
+    def fork(self):
+        probe = TargetTracker(self.config, centering=self.centering)
+        probe.previous, probe.source = self.previous, self.source
+        probe.locked_class = self.locked_class
+        return probe
+
+    def select(self, packet, now_ros, after_stamp=0., point=None):
         c = self.config
         rgb, depth = float(packet.get('rgb_stamp', 0)), float(packet.get('depth_stamp', 0))
-        if (not np.isfinite([rgb, depth, now_ros]).all()
-                or any(not 0 <= now_ros - s <= c.target_timeout_sec for s in (rgb, depth))
-                or rgb <= max(after_stamp, self.stamps[0])
-                or depth <= max(after_stamp, self.stamps[1])
-                or abs(rgb - depth) > c.max_sync_delta_sec
-                or packet.get('registered_depth') is not True or packet.get('error')):
+        if (not np.isfinite([rgb, now_ros]).all()
+                or not 0 <= now_ros - rgb <= c.target_timeout_sec
+                or rgb <= max(after_stamp, self.stamps[0]) or packet.get('error')):
+            raise SafeStop('RGB exposure is stale, repeated or invalid')
+        depth_ready = (np.isfinite(depth) and depth > after_stamp
+                       and 0 <= now_ros - depth <= c.target_timeout_sec
+                       and abs(rgb - depth) <= c.max_sync_delta_sec
+                       and packet.get('registered_depth') is True)
+        if not self.centering and (not depth_ready or depth <= self.stamps[1]):
             raise SafeStop('RGB-D is stale, repeated, unregistered or unsynchronized')
         size = np.asarray(packet.get('image_size', []), dtype=float)
         if size.shape != (2,) or not np.isfinite(size).all() or np.any(size <= 0):
             raise SafeStop('Missing RGB image size')
-        source = (tuple(size), packet.get('rgb_frame_id'), packet.get('depth_frame_id'))
+        source = (tuple(size), packet.get('rgb_frame_id'))
+        if not self.centering:
+            source += (packet.get('depth_frame_id'),)
         if not all(isinstance(frame, str) and frame for frame in source[1:]):
             raise SafeStop('Missing RGB-D optical frame identity')
         if self.source is not None and source != self.source:
             raise SafeStop('RGB-D frame identity or image size changed')
         candidates = []
+        desired_class = self.locked_class or (c.center_target_class if self.centering else c.target_class)
         for item in packet.get('detections', []):
-            if item.get('class_name') != c.target_class or item.get('depth_valid') is not True:
+            item_class = item.get('class_name')
+            if not item_class or (desired_class != 'all' and item_class != desired_class):
                 continue
             try:
                 uv = np.asarray(item['center_pixel'], dtype=float)
                 box = np.asarray(item['bbox'], dtype=float)
-                d, confidence = float(item['depth_mm']), float(item['confidence'])
+                d = (float(item['depth_mm']) if depth_ready and item.get('depth_valid') is True
+                     else float('nan'))
+                if not self.centering and not np.isfinite(d):
+                    continue
+                if not np.isfinite(d) or d <= 0:
+                    d = float('nan')
+                confidence = float(item['confidence'])
                 if (uv.shape != (2,) or box.shape != (4,)
-                        or not np.isfinite(np.r_[uv, box, d, confidence]).all()
-                        or d <= 0 or not c.minimum_confidence <= confidence <= 1
+                        or not np.isfinite(np.r_[uv, box, confidence]).all()
+                        or not c.minimum_confidence <= confidence <= 1
                         or np.any(uv < 0) or np.any(uv >= size)
                         or np.any(box[2:] <= box[:2]) or np.any(box[:2] < 0)
                         or np.any(box[2:] > size)
                         or np.any(uv < box[:2]) or np.any(uv > box[2:])):
+                    continue
+                if not self.centering and not np.isfinite(d):
+                    continue
+                if point is not None and (np.any(point < box[:2]) or np.any(point > box[2:])):
                     continue
                 if self.previous is not None:
                     old_uv, old_box, old_depth = self.previous
@@ -168,13 +204,21 @@ class TargetTracker:
                     if (np.linalg.norm(uv - old_uv) > c.track_gate_px
                             or not .5 <= ratio <= 2 or abs(d - old_depth) > 15):
                         continue
-                candidates.append((uv, box, d, confidence))
+                    if self.centering:
+                        overlap = np.maximum(0, np.minimum(box[2:], old_box[2:])
+                                             - np.maximum(box[:2], old_box[:2]))
+                        if np.prod(overlap) < .2 * np.prod(old_box[2:] - old_box[:2]):
+                            continue
+                candidates.append((uv, box, d, confidence, item_class))
             except (KeyError, TypeError, ValueError):
                 continue
         if len(candidates) != 1:
-            raise SafeStop('Target lost or ambiguous; cannot establish the same black object')
-        uv, box, d, confidence = candidates[0]
+            raise SafeStop('Target lost or ambiguous; select a distinct target')
+        uv, box, d, confidence, item_class = candidates[0]
+        if self.centering:
+            self.locked_class = item_class
         self.previous = (uv, box, d)
+        depth = depth if np.isfinite(d) else 0.
         self.stamps = (rgb, depth)
         self.source = source
         return np.r_[uv, d], size / 2, confidence, box.tolist(), rgb, depth

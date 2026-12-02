@@ -32,6 +32,9 @@ class PoseValidatorService(Node):
             'dobot_visual_servo_validation_service',
             self.visual_servo_trajectory_callback,
         )
+        self.create_service(
+            EvaluatePTPTrajectory, 'dobot_observation_validation_service',
+            self.observation_trajectory_callback)
         self.create_subscription(
             Float64MultiArray,
             'dobot_pose_raw',
@@ -187,6 +190,21 @@ class PoseValidatorService(Node):
             response.message = 'Visual servo permits translations up to 3 mm only'
             return response
         response.is_valid, response.message = self.is_target_valid(list(request.target), 2)
+        return response
+
+    def observation_trajectory_callback(self, request, response):
+        response.is_valid = False
+        target = list(request.target)
+        if (not self.enable_collision_check or not self.detect_ground_collision
+                or int(request.motion_type) != 2 or len(target) != 4 or len(self.dobot_pose) != 4
+                or not 0 <= time.monotonic() - self.pose_received_monotonic <= .3
+                or not all(math.isfinite(v) for v in [*target, *self.dobot_pose])):
+            response.message = 'Observation requires fresh MOVL, collision and ground checks'
+            return response
+        if any(abs(a - b) > .2 for a, b in zip(target[2:], self.dobot_pose[2:])):
+            response.message = 'Observation transit must hold Z and R'
+            return response
+        response.is_valid, response.message = self.is_target_valid(target, 2)
         return response
 
     def are_angles_in_range_joint(self, angles):

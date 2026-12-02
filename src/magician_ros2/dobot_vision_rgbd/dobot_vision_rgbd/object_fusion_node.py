@@ -47,6 +47,23 @@ class ObjectFusion:
         self.class_rules = class_rules
         self.reject = class_rules['rejection']
 
+    def center_candidates(self, color):
+        detections = []
+        for shape in self.shape_detector.detect(color):
+            appearance = self.color_classifier.classify(color, shape['contour'])
+            name, _, _ = self._classify(shape['shape'], appearance['color'], None, None)
+            if name == 'unknown':
+                continue
+            moments = cv2.moments(shape['contour'])
+            if moments['m00'] <= 0:
+                continue
+            detections.append({
+                'class_name': name, 'bbox': shape['bbox'],
+                'center_pixel': [moments['m10'] / moments['m00'], moments['m01'] / moments['m00']],
+                'confidence': (shape['shape_score'] + appearance['color_score']) / 2,
+            })
+        return detections
+
     def process(self, color, depth_mm, intrinsics):
         detections = []
         debug_masks = []
@@ -155,6 +172,9 @@ class ObjectFusionNode(Node):
         if not np.isfinite(self.processing_fps) or self.processing_fps <= 0:
             raise ValueError('processing_fps must be finite and positive')
         self.last_processed = 0.0
+        self.last_center_processed = 0.0
+        self.center_sequence = 0
+        self.rgb_source_topic = self.resolve_topic_name(str(get('color_topic')))
         self.require_registered = bool(get('require_registered_depth'))
         self.debug = bool(get('debug_enabled'))
         self.annotated_path = str(get('annotated_output_path'))
@@ -167,6 +187,7 @@ class ObjectFusionNode(Node):
         if not self.dry_run or self.allow_real_motion:
             raise RuntimeError('RGB-D Vision is detection-only: dry_run=true and allow_real_motion=false are required')
         self.detections_pub = self.create_publisher(String, str(get('detections_topic')), 10)
+        self.center_pub = self.create_publisher(String, '/dobot_vision/auto_center_rgb', 1)
         self.status_pub = self.create_publisher(String, str(get('status_topic')), 10)
         self.last_rgb = self.last_depth = self.last_sync = None
         self.last_detection_health = ([], self.max_delta + 1, False,
@@ -196,6 +217,7 @@ class ObjectFusionNode(Node):
         self.sync = message_filters.ApproximateTimeSynchronizer(
             [self.color_sub, self.depth_sub, self.info_sub], queue, self.max_delta / 1000.0)
         self.sync.registerCallback(self.callback)
+        self.color_sub.registerCallback(self._publish_center_rgb)
         # The downstream calibration depth lease is only 0.5 seconds.
         self.create_timer(0.1, self.publish_health)
 
@@ -218,6 +240,33 @@ class ObjectFusionNode(Node):
             and message.step >= message.width * channels[message.encoding]
             and len(message.data) == message.height * message.step
         )
+
+    def _publish_center_rgb(self, message):
+        now = time.monotonic()
+        if not self.rgb_payload_valid or now - self.last_center_processed < 1.0 / self.processing_fps:
+            return
+        self.last_center_processed = now
+        if self.center_pub.get_subscription_count() == 0:
+            return
+        try:
+            color = self.bridge.imgmsg_to_cv2(message, desired_encoding='bgr8')
+            detections = self.fusion.center_candidates(color)
+            ok, jpeg = cv2.imencode('.jpg', color, [cv2.IMWRITE_JPEG_QUALITY, 65])
+            if not ok:
+                return
+        except (ValueError, cv2.error) as exc:
+            self.get_logger().warn(f'Auto Center RGB processing failed: {exc}')
+            return
+        packet = String()
+        self.center_sequence += 1
+        packet.data = json.dumps({
+            'rgb_stamp': self._stamp(message), 'rgb_frame_id': message.header.frame_id,
+            'rgb_source_topic': self.rgb_source_topic,
+            'sequence': self.center_sequence,
+            'image_size': [message.width, message.height], 'detections': detections,
+            'preview_jpeg': base64.b64encode(jpeg).decode('ascii'),
+        }, allow_nan=False, separators=(',', ':'))
+        self.center_pub.publish(packet)
 
     def _mark_depth(self, message):
         self.last_depth = time.monotonic()

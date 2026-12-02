@@ -90,6 +90,7 @@ def _maybe_start_vision(context, *args, **kwargs):
         return [IncludeLaunchDescription(
             PythonLaunchDescriptionSource(vision_launch),
             launch_arguments={
+                'camera_namespace': LaunchConfiguration('orbbec_camera_name'),
                 'camera_expected_fps': LaunchConfiguration('camera_fps'),
                 'camera_minimum_fps': LaunchConfiguration('camera_minimum_fps'),
                 'camera_freshness_timeout_s': '1.5',
@@ -164,7 +165,7 @@ def generate_launch_description():
     )
     camera_raw_topic_arg = DeclareLaunchArgument(
         'camera_raw_topic',
-        default_value='/camera/color/image_raw',
+        default_value=PathJoinSubstitution(['/', LaunchConfiguration('orbbec_camera_name'), 'color', 'image_raw']),
     )
     camera_compressed_topic_arg = DeclareLaunchArgument(
         'camera_compressed_topic',
@@ -343,6 +344,7 @@ def generate_launch_description():
             host_arg,
             port_arg,
             camera_device_arg,
+            orbbec_camera_name_arg,
             camera_raw_topic_arg,
             camera_compressed_topic_arg,
             enable_camera_preview_arg,
@@ -365,7 +367,6 @@ def generate_launch_description():
                                   choices=['true', 'false']),
             DeclareLaunchArgument('enable_cloud_health_validation', default_value='false',
                                   choices=['true', 'false']),
-            orbbec_camera_name_arg,
             orbbec_serial_number_arg,
             orbbec_depth_registration_arg,
             start_vision_arg,

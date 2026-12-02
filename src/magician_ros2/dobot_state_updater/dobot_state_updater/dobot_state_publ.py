@@ -5,11 +5,12 @@ from geometry_msgs.msg import PoseStamped
 from geometry_msgs.msg import TransformStamped
 from tf2_ros import TransformBroadcaster
 import math
+import json
 import struct
 from contextlib import suppress
 from dobot_msgs.msg import GripperStatus, DobotAlarmCodes
 import os
-from std_msgs.msg import Float64, Float64MultiArray
+from std_msgs.msg import Float64, Float64MultiArray, String
 
 from dobot_driver.dobot_handle import bot
 
@@ -28,6 +29,10 @@ class DobotPublisher(Node):
         self.publisher_TCP = self.create_publisher(PoseStamped, 'dobot_TCP', 10)
         self.publisher_pose_raw = self.create_publisher(Float64MultiArray, 'dobot_pose_raw', 10)
         self.publisher_alarms = self.create_publisher(DobotAlarmCodes, 'dobot_alarms', 10)
+        self.publisher_identity = self.create_publisher(String, 'dobot_hardware_identity', 1)
+        self.identity_timer = self.create_timer(2., self.publish_identity)
+        self.identity = None
+        self.device_ms = None
         self.subscription = self.create_subscription(GripperStatus, 'gripper_status_rviz', self.listener_callback, 10)
         timer_period = 0.05  # 50ms = 20Hz
         self.timer = self.create_timer(timer_period, self.timer_callback)
@@ -49,6 +54,24 @@ class DobotPublisher(Node):
 
     def ignore_msg(self):
         bot.reset_input_buffer()
+
+    def publish_identity(self):
+        try:
+            uptime = bot.get_device_time()
+            if type(uptime) is not int:
+                raise ValueError('Dobot device clock unavailable')
+            if self.identity is None or (self.device_ms is not None and uptime < self.device_ms):
+                serial = (bot.get_device_serial_number() or '').strip('\x00 ')
+                version = bot.get_device_version()
+                if not serial or not version or len(version) != 3:
+                    raise ValueError('Dobot serial or firmware unavailable')
+                self.identity = {'serial': serial, 'firmware': '.'.join(map(str, version))}
+            self.device_ms = uptime
+            payload = dict(self.identity, uptime_ms=uptime)
+        except (OSError, ValueError, TypeError, struct.error):
+            self.identity = None
+            payload = {'error': 'Dobot identity or device clock could not be read'}
+        self.publisher_identity.publish(String(data=json.dumps(payload)))
 
     @staticmethod
     def check_received_msg_type(msg):

@@ -239,7 +239,9 @@ class CameraHealthNode(Node):
         self.vision_health_time = None
         self.create_subscription(String, '/dobot_vision/status',
                                  self.receive_vision_health, 10)
-        self.protection_client = self.create_client(GetBool, '/camera/get_ldp_protection_status')
+        self.declare_parameter('protection_service', '/camera/get_ldp_protection_status')
+        self.protection_client = self.create_client(
+            GetBool, self.get_parameter('protection_service').value)
         self.protection_future = None
         self.protection_active = None
         self.protection_checked_at = None

@@ -26,6 +26,26 @@ def test_page_assets_and_telemetry_are_available():
     assert client.get('/api/visual_servo/status').json()['calibration_required'] is False
 
 
+def test_auto_center_one_click_route_and_credentials():
+    n = node()
+    n.visual_servo.center_status = Mock(return_value={'servo_state': 'IDLE', 'mode': 'HARDWARE'})
+    n.visual_servo.start_center = Mock(return_value={'accepted': True})
+    client = TestClient(create_app(n))
+    assert 'AUTO CENTER</button>' in client.get('/auto-center').text
+    assert 'START SYSTEM</button>' in client.get('/auto-center').text
+    assert 'class="stop">STOP</button>' in client.get('/auto-center').text
+    assert client.get('/static/auto_center.js').status_code == 200
+    assert client.get('/api/visual_servo/center/status').json()['mode'] == 'HARDWARE'
+    path = '/api/visual_servo/center'
+    data = {'point': [120, 200], 'rgb_stamp': 100.}
+    assert client.post(path, json=data).status_code == 401
+    headers = {'Authorization': 'Bearer secret', 'Origin': 'https://untrusted.example'}
+    assert client.post(path, json=data, headers=headers).status_code == 403
+    headers['Origin'] = 'http://testserver'
+    assert client.post(path, json=data, headers=headers).json()['accepted']
+    n.visual_servo.start_center.assert_called_once_with(data)
+
+
 @pytest.mark.parametrize('action', ['enable', 'start'])
 def test_motion_admission_requires_operator_credentials_and_same_origin(action):
     n = node()

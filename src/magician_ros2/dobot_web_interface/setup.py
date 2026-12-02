@@ -14,7 +14,8 @@ setup(
                                  'static/operator.js', 'static/maintenance.html',
                                     'static/maintenance.js', 'static/workspace.js', 'static/object_calibration.js',
                                     'static/visual_servo.html', 'static/visual_servo.js',
-                                    'static/visual_servo.css']},
+                                 'static/visual_servo.css', 'static/auto_center.html',
+                                 'static/auto_center.js']},
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml', 'README.md']),

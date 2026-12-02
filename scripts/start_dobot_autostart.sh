@@ -333,12 +333,13 @@ while kill -0 "${stack_pid}" 2>/dev/null; do
       if [[ -z "${current_failure}" && "${START_CAMERA,,}" =~ ^(1|true|yes|on)$ ]]; then
         if [[ "${status_payload}" == *'"camera_health_fresh":true'* \
               && "${status_payload}" == *'"rgb_fresh":true'* \
-              && "${status_payload}" == *'"depth_fresh":true'* ]]; then
+              && ( "${status_payload}" == *'"depth_fresh":true'* \
+                || "${status_payload}" == *'"auto_center_rgb_only_commissioned":true'* ) ]]; then
           camera_verified=true
         elif [[ "${camera_verified}" == true ]]; then
-          current_failure='Camera health heartbeat or live RGB-D stream was lost'
+          current_failure='Camera health heartbeat or required image stream was lost'
         elif (( SECONDS >= web_deadline )); then
-          current_failure='Camera health heartbeat and live RGB-D did not become ready before their deadline'
+          current_failure='Camera health heartbeat and required image stream missed their readiness deadline'
         fi
       fi
       # Monitor the detector heartbeat. Invalid scene depth blocks production

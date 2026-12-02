@@ -36,3 +36,10 @@ visual_servo:
   assembly_radius_mm: 0.0
   clearance_mm: 10.0
   geometry_confirmed: false
+  center_commissioned: false
+  center_evidence: ''
+  center_target_class: all
+  center_observation_pose_mm: []
+  center_allow_rgb_only: false
+  center_stop_margin_mm: 0.0
+  center_stop_settle_sec: 0.0

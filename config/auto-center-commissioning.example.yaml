@@ -1,0 +1,23 @@
+# Blank station measurements intentionally block hardware Auto Center.
+visual_servo:
+  center_target_class: black_cap
+  initial_probe_mm: 1.0
+  max_step_mm: 1.0
+  max_iterations: 1
+  max_travel_mm: 1.5
+  velocity_ratio: 0.05
+  acceleration_ratio: 0.05
+  # The candidate settings above are for review before the first authorized probe.
+  # Record measured stopping behavior at the highest ratios used for any trial.
+  geometry_confirmed: false
+  free_volume_min_mm: []
+  free_volume_max_mm: []
+  assembly_radius_mm: 0.0
+  clearance_mm: 10.0
+  stop_depth_mm: 200.0
+  center_commissioned: false
+  center_evidence: ''
+  center_observation_pose_mm: []
+  center_stop_margin_mm: 0.0
+  center_stop_settle_sec: 0.0
+  center_allow_rgb_only: false

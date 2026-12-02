@@ -3,6 +3,7 @@ uint8 MOTION_TYPE_MOVJ_XYZ = 1
 uint8 MOTION_TYPE_MOVL_XYZ = 2
 uint8 MOTION_TYPE_MOVJ_ANGLE = 4
 uint8 MOTION_TYPE_MOVL_ANGLE = 5
+uint8 MOTION_TYPE_GUARDED_HOME = 100
 #goal definition
 uint8 motion_type
 float64[4]  target_pose

@@ -27,4 +27,7 @@ button.stop { background: #ad2530; border-color: #ff9393; }
 button:focus-visible, a:focus-visible, input:focus-visible { outline: 3px solid #ffda76; outline-offset: 3px; }
 #command { color: #ffda76; }
 #reason { overflow-wrap: anywhere; }
+.auto-center { padding-bottom: 72px; }
+.auto-center .buttons { grid-template-columns: 1fr; }
+.auto-center #stop { position: fixed; right: 20px; bottom: 16px; z-index: 2; min-width: 100px; }
 @media (max-width: 850px) { .layout { grid-template-columns: 1fr; } main { padding: 12px; } }

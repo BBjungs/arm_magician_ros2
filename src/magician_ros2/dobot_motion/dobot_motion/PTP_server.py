@@ -1,4 +1,6 @@
 import math
+import os
+from pathlib import Path
 from threading import Event, Lock
 import time
 
@@ -7,6 +9,7 @@ from dobot_msgs.action import PointToPoint
 from dobot_msgs.msg import DobotAlarmCodes
 from dobot_msgs.srv import EvaluatePTPTrajectory, GetPTPCommonParams, SetPTPCommonParams
 import rclpy
+import yaml
 from rcl_interfaces.msg import SetParametersResult
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -17,6 +20,7 @@ from std_msgs.msg import Float64MultiArray
 
 from .PTP_params_class import declare_PTP_params
 
+GUARDED_HOME = 100
 
 class DobotPTPServer(Node):
 
@@ -84,7 +88,7 @@ class DobotPTPServer(Node):
         if not self.client_validate_goal.wait_for_service(timeout_sec=15.0):
             raise RuntimeError('Trajectory validation service is not available')
 
-        self.motion_types_list = [1, 2, 4, 5]
+        self.motion_types_list = [1, 2, 4, 5, GUARDED_HOME]
         self.motion_type = None
         self.dobot_pose = []
         self.active_alarms = False
@@ -190,7 +194,7 @@ class DobotPTPServer(Node):
 
     def tcp_position_callback(self, msg):
         with self._state_lock:
-            if self.motion_type not in [0, 1, 2, 7, 8, 9] or len(msg.data) < 4:
+            if self.motion_type not in [0, 1, 2, 7, 8, 9, GUARDED_HOME] or len(msg.data) < 4:
                 return
             if not all(math.isfinite(v) for v in msg.data[:4]):
                 self._pose_received_at = None
@@ -290,6 +294,9 @@ class DobotPTPServer(Node):
         if motion_type not in self.motion_types_list:
             self.get_logger().warn('Goal rejected: unsupported motion type')
             return GoalResponse.REJECT
+        if motion_type == GUARDED_HOME and os.environ.get('DOBOT_GUARDED_HOME') != '1':
+            self.get_logger().warn('Guarded HOME is disabled for this station')
+            return GoalResponse.REJECT
         if not self.is_ratio_valid(goal_request.velocity_ratio):
             self.get_logger().warn('Goal rejected: invalid velocity ratio')
             return GoalResponse.REJECT
@@ -305,7 +312,7 @@ class DobotPTPServer(Node):
 
         accepted = False
         try:
-            validation = self.send_request_check_trajectory(target, motion_type)
+            validation = self.send_request_check_trajectory(target, 2 if motion_type == GUARDED_HOME else motion_type)
             if validation is None or not validation.is_valid:
                 message = getattr(validation, 'message', 'no validation response')
                 self.get_logger().warn(f'Goal rejected: {message}')
@@ -320,7 +327,12 @@ class DobotPTPServer(Node):
                 return GoalResponse.REJECT
             velocity = int(goal_request.velocity_ratio * 100)
             acceleration = int(goal_request.acceleration_ratio * 100)
-            bot.set_point_to_point_common_params(velocity, acceleration)
+            if motion_type == GUARDED_HOME:
+                if not self._guarded_home_allowed(target):
+                    self.get_logger().error('Guarded HOME rejected: approved start or firmware endpoint differs')
+                    return GoalResponse.REJECT
+            else:
+                bot.set_point_to_point_common_params(velocity, acceleration)
             accepted = True
             self.get_logger().info(
                 f'Goal accepted: motion_type={motion_type}, target={target}'
@@ -365,6 +377,18 @@ class DobotPTPServer(Node):
             self.get_logger().error(f'Failed to stop Dobot queue: {exc}')
             return False
 
+    def _guarded_home_allowed(self, target):
+        path = Path(os.environ.get('DOBOT_STATION_PROFILE',
+                                  str(Path.home() / '.config/dobot/station_profile.yaml')))
+        profile = yaml.safe_load(path.read_text())
+        if profile.get('status') != 'VERIFIED' or profile.get('version') != 1:
+            return False
+        reference = profile.get('reference_pose') or []
+        home = bot.get_homing_parameters() or []
+        return (self.is_goal_reached(target, reference, .01)
+                and self.is_goal_reached(target, self._current_pose(), .2)
+                and self.is_goal_reached(target, home, .2))
+
     def execute_callback(self, goal_handle):
         """Execute a reserved goal with cancellation and a motion watchdog."""
         target = list(goal_handle.request.target_pose)
@@ -383,10 +407,26 @@ class DobotPTPServer(Node):
                 result.achieved_pose = self._current_pose() or [0.0] * 4
                 self.get_logger().error('Goal aborted before dispatch: unsafe robot state')
                 return result
-            bot.set_point_to_point_command(motion_type, *target)
+            home_index = None
+            if motion_type == GUARDED_HOME:
+                if not self._guarded_home_allowed(target):
+                    goal_handle.abort()
+                    result.achieved_pose = self._current_pose() or [0.0] * 4
+                    return result
+                previous_index = bot.get_current_queue_index()
+                if previous_index is None:
+                    raise RuntimeError('Could not read firmware queue before HOME')
+                home_index = bot.set_homing_command(0, queue=True)
+                if type(home_index) is not int or home_index <= previous_index:
+                    raise RuntimeError('Missing or invalid queued HOME acknowledgment')
+            else:
+                bot.set_point_to_point_command(motion_type, *target)
+            last_pose_stamp = time.monotonic()
 
             while time.monotonic() < deadline:
-                current_pose = self._current_pose()
+                with self._state_lock:
+                    current_pose = list(self.dobot_pose)
+                    pose_stamp = self._pose_received_at
                 if goal_handle.is_cancel_requested:
                     if self._stop_motion():
                         goal_handle.canceled()
@@ -411,21 +451,26 @@ class DobotPTPServer(Node):
                     self.get_logger().error('Goal aborted because robot state is stale')
                     return result
 
-                if (
-                    self.is_goal_reached(target, current_pose, 0.2)
-                    and self.is_pose_stable(pose_history)
-                ):
-                    goal_handle.succeed()
-                    result.achieved_pose = current_pose
-                    self.get_logger().info(f'Goal reached: {current_pose}')
-                    return result
-
-                if len(current_pose) == 4:
+                if len(current_pose) == 4 and pose_stamp is not None and pose_stamp > last_pose_stamp:
+                    last_pose_stamp = pose_stamp
                     feedback = PointToPoint.Feedback()
                     feedback.current_pose = current_pose
                     goal_handle.publish_feedback(feedback)
-                    pose_history.append(current_pose)
-                    pose_history = pose_history[-2:]
+                    queue_finished = True
+                    if home_index is not None:
+                        index = bot.get_current_queue_index()
+                        if index is None:
+                            raise RuntimeError('Could not verify queued HOME completion')
+                        queue_finished = index == home_index
+                    if queue_finished and self.is_goal_reached(target, current_pose, 0.2):
+                        pose_history = [*pose_history[-1:], current_pose]
+                        if self.is_pose_stable(pose_history):
+                            goal_handle.succeed()
+                            result.achieved_pose = current_pose
+                            self.get_logger().info(f'Goal reached: {current_pose}')
+                            return result
+                    else:
+                        pose_history.clear()
 
                 time.sleep(0.1)
 

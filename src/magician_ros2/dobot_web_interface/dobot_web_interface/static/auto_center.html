@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dobot Auto Center</title>
+  <link rel="stylesheet" href="/static/visual_servo.css">
+  <script src="/static/auto_center.js" defer></script>
+</head>
+<body class="auto-center">
+<main>
+  <header>
+    <a href="/">← หน้าควบคุม Dobot</a>
+    <h1>Auto Center</h1>
+    <p>กด START SYSTEM เพื่อตรวจสถานี จากนั้นกด AUTO CENTER เมื่อพื้นที่ปลอดภัยและ E-STOP พร้อมใช้งาน</p>
+  </header>
+  <div class="layout">
+    <section aria-label="ภาพสดจากกล้อง RGB">
+      <div class="camera">
+        <img id="camera" hidden alt="ภาพสดจากกล้อง RGB" width="640" height="480">
+        <svg id="overlay" viewBox="0 0 640 480" aria-label="ตำแหน่งชิ้นงานและจุดกลางภาพ">
+          <g id="candidates"></g>
+          <rect id="box" hidden></rect>
+          <path id="reference" d="M308 240h24 M320 228v24"></path>
+          <circle id="target" r="5" hidden></circle>
+        </svg>
+      </div>
+      <label>ชิ้นงานเป้าหมาย
+        <select id="objects"><option value="">เลือกชิ้นงาน</option></select>
+      </label>
+      <dl class="telemetry">
+        <div><dt>Pixel Error X / Y</dt><dd id="error">—</dd></div>
+        <div><dt>TCP X / Y / Z / R</dt><dd id="tcp">—</dd></div>
+        <div><dt>การเคลื่อนที่ล่าสุด ΔX / ΔY</dt><dd id="move">—</dd></div>
+        <div><dt>จำนวน Correction</dt><dd id="corrections">—</dd></div>
+        <div><dt>Hardware / Motion Controller</dt><dd id="robot">—</dd></div>
+        <div><dt>Target Lock</dt><dd id="lock">—</dd></div>
+        <div><dt>เฟรมต่อเนื่องในเกณฑ์ ±12 px</dt><dd id="stable">—</dd></div>
+        <div><dt>Depth</dt><dd id="depth">—</dd></div>
+      </dl>
+    </section>
+    <section class="controls" aria-label="ควบคุม Auto Center">
+      <h2 id="state" aria-live="polite">DISCONNECTED</h2>
+      <p id="mode">—</p>
+      <p id="reason" role="status">กำลังตรวจสถานะ</p>
+      <p id="station">รอข้อมูลสถานี</p>
+      <div class="buttons">
+        <button id="system">START SYSTEM</button>
+        <button id="start" disabled>AUTO CENTER</button>
+      </div>
+      <p id="command" role="alert"></p>
+      <details>
+        <summary>Advanced Settings</summary>
+        <label>Maintenance token
+          <input id="token" type="password" autocomplete="off">
+        </label>
+        <form id="commission">
+          <p>บันทึกค่าที่ตรวจรับและตำแหน่งแขนปัจจุบัน ระบบตรวจเส้นทางโดยไม่สั่งเคลื่อน</p>
+          <label>เอกสารหลักฐานสถานี <input name="evidence" required></label>
+          <label>ขอบเขตพื้นที่ต่ำสุด X Y Z (mm) <input name="free_volume_min_mm" required></label>
+          <label>ขอบเขตพื้นที่สูงสุด X Y Z (mm) <input name="free_volume_max_mm" required></label>
+          <div id="measurements"></div>
+          <label><input name="center_allow_rgb_only" type="checkbox"> ตรวจรับการเคลื่อนที่ที่ระดับ Z คงที่เมื่อ depth หายแล้ว</label>
+          <label><input name="workspace_verified" type="checkbox"> ตรวจพื้นที่จริงและแนวเคลื่อนทั้งแขนแล้ว</label>
+          <label><input name="mount_verified" type="checkbox"> ตรวจการติดตั้งกล้อง หัวดูด และสายแล้ว</label>
+          <label><input name="stop_verified" type="checkbox"> ทดสอบ STOP และ E-STOP ตามค่าที่บันทึกแล้ว</label>
+          <label><input name="observation_verified" type="checkbox"> ตรวจตำแหน่งปัจจุบันและทางเข้า X/Y ในพื้นที่ที่บันทึกแล้ว</label>
+          <label><input name="reference_verified" type="checkbox"> ตรวจ firmware HOME แบบเข้าคิวและการยกเลิกจริงจากตำแหน่งนี้แล้ว</label>
+          <div class="buttons">
+            <button type="submit" value="plan">ตรวจแผน</button>
+            <button type="submit" value="save">บันทึกผลตรวจรับ</button>
+            <button id="invalidate" type="button">ยกเลิกโปรไฟล์เมื่อสถานีเปลี่ยน</button>
+          </div>
+        </form>
+        <pre id="stationDetail"></pre>
+      </details>
+    </section>
+  </div>
+</main>
+<button id="stop" class="stop">STOP</button>
+</body>
+</html>

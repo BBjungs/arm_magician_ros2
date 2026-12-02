@@ -27,6 +27,8 @@ from dobot_web_interface.system_integration import StartupStateMachine
 from dobot_web_interface.system_integration import aggregate_system_readiness
 from dobot_web_interface.system_integration import is_pose
 from dobot_web_interface.visual_servo_runtime import VisualServoRuntime
+from dobot_web_interface.auto_station import AutoStation
+from geometry_msgs.msg import PoseStamped
 from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
@@ -518,8 +520,20 @@ class DobotWebNode(Node):
             10,
         )
         self.declare_parameter('visual_servo_config_path', os.environ.get('DOBOT_VISUAL_SERVO_CONFIG', ''))
+        self._motion_admission_lock = threading.Lock()
         self.visual_servo = VisualServoRuntime(
             self, str(self.get_parameter('visual_servo_config_path').value))
+        self.declare_parameter('station_profile_path', os.environ.get(
+            'DOBOT_STATION_PROFILE', str(Path.home() / '.config/dobot/station_profile.yaml')))
+        self.auto_station = AutoStation(
+            self, self.visual_servo, self.get_parameter('station_profile_path').value)
+        self.visual_servo.station = self.auto_station
+        self.create_subscription(String, 'dobot_hardware_identity', self.auto_station.identity_received, 1)
+        self.create_timer(.5, self.auto_station.poll)
+        self.create_subscription(PoseStamped, 'dobot_TCP', self.visual_servo.stamped_tcp, 10)
+        self.create_subscription(JointState, 'joint_states', self.visual_servo.stamped_joints, 10)
+        self.create_subscription(
+            String, '/dobot_vision/auto_center_rgb', self.visual_servo._center_rgb, 1)
         # The supervisor only observes and cancels.  All physical startup
         # actions are dispatched by a short-lived worker, never from a ROS
         # subscription callback.
@@ -917,6 +931,9 @@ class DobotWebNode(Node):
         result['motion_mode'] = (
             'REAL' if result['runtime']['real_motion_enabled'] else 'DRY_RUN'
         )
+        servo = getattr(self, 'visual_servo', None)
+        result['runtime']['auto_center_rgb_only_commissioned'] = bool(
+            servo is not None and servo.rgb_only_commissioned)
         return result
 
     def system_startup(self):
@@ -1011,7 +1028,7 @@ class DobotWebNode(Node):
             try:
                 self.visual_servo.health(allow_motion=True)
             except Exception as exc:
-                self.visual_servo.stop(reason=str(exc))
+                self.visual_servo.stop(reason=str(exc), state=getattr(exc, 'state', 'FAULT'))
             return
         if self._motion_is_authorized():
             return
@@ -3076,6 +3093,12 @@ class DobotWebNode(Node):
             raise RuntimeError('Visual servo owns motion; press STOP first')
         if self._calibration_is_active():
             raise RuntimeError('Calibration owns motion; press STOP before manual movement')
+        with self._motion_admission_lock:
+            if self._visual_servo_owns_control() or self._control_snapshot()['state'] == 'FAULT':
+                raise RuntimeError('Motion is reserved or faulted; inspect STOP and controller state')
+            return self._send_move(payload)
+
+    def _send_move(self, payload):
         target_pose = payload.get('target_pose')
         if not isinstance(target_pose, list) or len(target_pose) != 4:
             raise ValueError('target_pose must contain four numbers')
@@ -3114,7 +3137,21 @@ class DobotWebNode(Node):
             goal,
             feedback_callback=self._feedback_callback,
         )
-        goal_handle = self._wait_for_future(future, 5.0)
+        try:
+            goal_handle = self._wait_for_future(future, 5.0)
+        except TimeoutError:
+            self._fault_control_operation()
+
+            def cancel_late_goal(done):
+                try:
+                    handle = done.result()
+                    if handle.accepted:
+                        handle.cancel_goal_async()
+                except Exception as exc:
+                    self.get_logger().error(f'Late PTP cancellation failed: {exc}')
+
+            future.add_done_callback(cancel_late_goal)
+            raise
         if not goal_handle.accepted:
             return {'accepted': False, 'message': 'Goal rejected'}
 
@@ -3150,19 +3187,35 @@ class DobotWebNode(Node):
     def call_homing(self, *, move_to_observation=True):
         if self._operation_is_active() or self._calibration_is_active():
             raise RuntimeError('Cannot HOME while an automatic operation is active; press STOP first')
+        with self._motion_admission_lock:
+            if self._visual_servo_owns_control() or self.visual_servo.uncertain_motion:
+                raise RuntimeError('Inspect and resolve the visual servo stop before HOME')
+            with self._goal_lock:
+                if self._active_goal_handle is not None:
+                    raise RuntimeError('Cannot HOME while a PTP goal is active')
+            return self._call_homing(move_to_observation=move_to_observation)
+
+    def _call_homing(self, *, move_to_observation):
         if not self.homing_client.wait_for_service(timeout_sec=0.25):
             raise ConnectionError('dobot_homing_service is not available')
+        self.auto_station.firmware_home_pose()
+        generation = self.visual_servo.stop_generation
+        with self._goal_lock:
+            before = None if self._latest_tcp_pose is None else np.asarray(self._latest_tcp_pose)
+            self._homing_confirmed = False
         response = self._wait_for_future(
             self.homing_client.call_async(ExecuteHomingProcedure.Request()),
             20.0,
         )
+        verified = bool(response.success) and self.auto_station.verify_observed_home(generation, before)
         with self._goal_lock:
-            self._homing_confirmed = bool(response.success)
+            self._homing_confirmed = verified
         result = {
-            'success': bool(response.success),
-            'message': response.instruction,
+            'success': verified,
+            'message': response.instruction if verified or not response.success else
+            'HOME did not finish at the verified stationary endpoint. Inspect the arm and E-STOP status.',
         }
-        if not response.success:
+        if not verified:
             return result
 
         with self._integration_lock:
@@ -3323,7 +3376,7 @@ def create_app(node):
                 return Response('Cross-origin servo request denied', status_code=403)
         if request.method == 'POST' and getattr(node, '_visual_servo_owns_control', lambda: False)() and (
             path.startswith('/api/calibration/') and not path.endswith('/abort')
-            or path in ('/api/system/startup', '/api/vision/calibration/auto',
+            or path in ('/api/system/startup', '/api/restart_connection', '/api/vision/calibration/auto',
                         '/api/vision/eye_in_hand/calibrate', '/api/workspace/proposal')
         ):
             return Response('Visual servo owns robot control; press STOP first', status_code=409)
@@ -3334,7 +3387,8 @@ def create_app(node):
             if origin and origin != str(request.base_url).rstrip('/'):
                 return Response('Cross-origin HOME request denied', status_code=403)
         protected = path in ('/maintenance', '/static/maintenance.html', '/static/maintenance.js')
-        protected = protected or (servo_command and path.endswith(('/enable', '/start')))
+        protected = protected or (servo_command and path.endswith(
+            ('/enable', '/start', '/center', '/commission', '/invalidate')))
         protected = protected or (request.method == 'POST' and (
             path.startswith('/api/calibration/') and not path.endswith('/abort')
             or path in ('/api/system/startup', '/api/move',
@@ -3385,6 +3439,32 @@ def create_app(node):
     @app.get('/visual-servo', response_class=HTMLResponse)
     def visual_servo_page():
         return (static_dir / 'visual_servo.html').read_text(encoding='utf-8')
+
+    @app.get('/auto-center', response_class=HTMLResponse)
+    def auto_center_page():
+        return (static_dir / 'auto_center.html').read_text(encoding='utf-8')
+
+    @app.get('/api/visual_servo/center/status')
+    def auto_center_status():
+        return _call_api(node.visual_servo.center_status)
+
+    @app.post('/api/visual_servo/center')
+    async def auto_center_start(request: Request):
+        payload = await request.json()
+        return await run_in_threadpool(_call_api, node.visual_servo.start_center, payload)
+
+    @app.post('/api/visual_servo/station/check')
+    def station_check():
+        return _call_api(node.auto_station.start)
+
+    @app.post('/api/visual_servo/station/commission')
+    async def station_commission(request: Request):
+        payload = await request.json()
+        return await run_in_threadpool(_call_api, node.auto_station.commission, payload)
+
+    @app.post('/api/visual_servo/station/invalidate')
+    def station_invalidate():
+        return _call_api(node.auto_station.invalidate)
 
     @app.get('/api/visual_servo/status')
     def visual_servo_status():

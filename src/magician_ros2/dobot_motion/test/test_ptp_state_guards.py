@@ -93,6 +93,24 @@ def test_stale_state_cannot_be_reported_as_success(server):
     handle.succeed.assert_not_called()
 
 
+def test_result_requires_two_distinct_post_dispatch_poses_at_target(server, monkeypatch):
+    handle = goal()
+    samples = iter([None, 200., None, 200.])
+    seen = []
+
+    def advance(_):
+        sample = next(samples)
+        seen.append(sample)
+        if sample is not None:
+            server.tcp_position_callback(SimpleNamespace(data=[sample / 1000., 0., .1, 0.]))
+
+    monkeypatch.setattr(ptp.time, 'sleep', advance)
+    result = server.execute_callback(handle)
+    handle.succeed.assert_called_once()
+    assert seen == [None, 200., None, 200.]
+    assert list(result.achieved_pose) == [200., 0., 100., 0.]
+
+
 def test_cancel_takes_priority_over_target_reached(server):
     handle = goal()
     ticks = [False, False, False, True]
@@ -121,3 +139,37 @@ def test_failed_stop_aborts_instead_of_reporting_canceled(server):
     handle.abort.assert_called_once()
     handle.canceled.assert_not_called()
     ptp.bot.start_queue.assert_not_called()
+
+
+def test_guarded_home_completion_requires_queue_index_and_post_dispatch_pose(server, monkeypatch):
+    server.motion_type = ptp.GUARDED_HOME
+    handle = goal()
+    handle.request.motion_type = ptp.GUARDED_HOME
+    server._guarded_home_allowed = Mock(return_value=True)
+    ptp.bot.get_current_queue_index.side_effect = [41, 41, 42, 42]
+    ptp.bot.set_homing_command.return_value = 42
+    monkeypatch.setattr(ptp.time, 'sleep', lambda _: server.tcp_position_callback(
+        SimpleNamespace(data=[.2, 0., .1, 0.])))
+    server.execute_callback(handle)
+    ptp.bot.set_homing_command.assert_called_once_with(0, queue=True)
+    ptp.bot.set_point_to_point_command.assert_not_called()
+    assert handle.publish_feedback.call_count == 3
+    handle.succeed.assert_called_once()
+
+
+def test_guarded_home_cancel_stops_and_clears_existing_firmware_queue(server):
+    server.motion_type = ptp.GUARDED_HOME
+    handle = goal()
+    handle.request.motion_type = ptp.GUARDED_HOME
+    server._guarded_home_allowed = Mock(return_value=True)
+    ptp.bot.get_current_queue_index.return_value = 41
+
+    def dispatch(*args, **kwargs):
+        handle.is_cancel_requested = True
+        return 42
+
+    ptp.bot.set_homing_command.side_effect = dispatch
+    server.execute_callback(handle)
+    ptp.bot.stop_queue.assert_called_once_with(force=True)
+    ptp.bot.clear_queue.assert_called_once()
+    handle.canceled.assert_called_once()

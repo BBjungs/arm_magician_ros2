@@ -23,6 +23,14 @@ def scene(color, object_depth=500, table_depth=530):
     return image, depth
 
 
+def test_center_candidates_use_rgb_silhouette_without_depth_or_intrinsics():
+    image, _ = scene((10, 10, 10))
+    item, = fusion().center_candidates(image)
+    assert item['class_name'] == 'black_cap'
+    assert item['center_pixel'] == pytest.approx([150, 150], abs=1)
+    assert item['confidence'] >= .70
+
+
 @pytest.mark.parametrize('color,expected', [
     ((0, 255, 255), 'yellow_cap'), ((10, 10, 10), 'black_cap'),
     ((245, 245, 245), 'white_cap')])
