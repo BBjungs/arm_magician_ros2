@@ -1,6 +1,8 @@
 import math
 import base64
+import hashlib
 import hmac
+from inspect import getfile
 import secrets
 import posixpath
 import os
@@ -9,11 +11,13 @@ import time
 import json
 from html import escape
 import subprocess
+import stat
 from pathlib import Path
 
 import cv2
 import numpy as np
 import rclpy
+from action_msgs.msg import GoalStatus
 from cv_bridge import CvBridge
 from dobot_msgs.action import PointToPoint
 from dobot_msgs.msg import DobotAlarmCodes
@@ -28,20 +32,36 @@ from dobot_web_interface.system_integration import aggregate_system_readiness
 from dobot_web_interface.system_integration import is_pose
 from dobot_web_interface.visual_servo_runtime import VisualServoRuntime
 from dobot_web_interface.auto_station import AutoStation
+from dobot_vision_yolo.auto_center import AutoCenter
 from geometry_msgs.msg import PoseStamped
 from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
+from rcl_interfaces.msg import ParameterType
+from rcl_interfaces.srv import GetParameters
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image
 import uvicorn
 from sensor_msgs.msg import JointState
-from std_msgs.msg import Float64MultiArray
+from std_msgs.msg import Bool, Float64MultiArray
 from std_msgs.msg import String
 from std_srvs.srv import Trigger
 
 
 TOOL_MAPPINGS = ('canonical',)
+
+
+def read_maintenance_token(path):
+    descriptor = os.open(Path(path).expanduser(), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(descriptor, encoding='utf-8') as stream:
+        mode = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(mode.st_mode) or mode.st_uid != os.getuid()
+                or mode.st_mode & 0o077 or not 0 < mode.st_size <= 4096):
+            raise ValueError('Maintenance token file must be a private regular file owned by the service user')
+        token = stream.read().strip()
+    if not token or any(character.isspace() for character in token):
+        raise ValueError('Maintenance token file must contain one token')
+    return token
 
 
 # The operator application deliberately has a very small vocabulary.  Keep
@@ -119,7 +139,7 @@ except ImportError:
 
 try:
     from dobot_vision_yolo.safety_guard import SafetyGuard
-    from dobot_vision_yolo.safety_guard import load_safety_config
+    from dobot_vision_yolo.safety_guard import default_safety_config, load_safety_config
 except ImportError:
     SafetyGuard = None
     load_safety_config = None
@@ -158,7 +178,8 @@ def _intrinsics_from_camera_info(message):
     height = int(message.height)
     fx = float(matrix[0])
     fy = float(matrix[4])
-    if width <= 0 or height <= 0 or fx <= 0.0 or fy <= 0.0:
+    if (width <= 0 or height <= 0 or fx <= 0.0 or fy <= 0.0
+            or not np.isfinite(matrix + list(message.d)).all()):
         raise ValueError('CameraInfo has invalid image size or focal length')
     return {
         'image_width': width,
@@ -230,6 +251,12 @@ class DobotWebNode(Node):
         self.port = int(self.get_parameter('port').value)
         self.api_token = str(self.get_parameter('api_token').value)
         self.maintenance_token = os.environ.get('DOBOT_MAINTENANCE_TOKEN', '') or self.api_token
+        token_file = os.environ.get('DOBOT_MAINTENANCE_TOKEN_FILE', '')
+        if token_file and not self.maintenance_token:
+            try:
+                self.maintenance_token = read_maintenance_token(token_file)
+            except (OSError, ValueError):
+                self.get_logger().error('Cannot read a private maintenance token from DOBOT_MAINTENANCE_TOKEN_FILE')
         # Transport credential for the in-process pick executor, not a motion permit.
         self.internal_api_token = secrets.token_urlsafe(32)
         self.camera_raw_topic = str(self.get_parameter('camera_raw_topic').value)
@@ -280,7 +307,13 @@ class DobotWebNode(Node):
         self.require_integrated_startup = bool(
             self.get_parameter('require_integrated_startup').value
         )
-        self.startup_auto = bool(self.get_parameter('startup_auto').value)
+        self.auto_center_only = os.environ.get('DOBOT_AUTO_CENTER_ONLY') == 'true'
+        self.startup_auto = not self.auto_center_only and bool(self.get_parameter('startup_auto').value)
+        self.hardware_interlock_topic = os.environ.get('DOBOT_HARDWARE_INTERLOCK_TOPIC', '').strip()
+        self.hardware_interlock_sample = None
+        if self.hardware_interlock_topic:
+            self.create_subscription(Bool, self.hardware_interlock_topic, self._hardware_interlock_callback,
+                                     qos_profile_sensor_data)
         self.startup_auto_motion = bool(
             self.get_parameter('startup_auto_motion').value
         )
@@ -399,6 +432,9 @@ class DobotWebNode(Node):
         self._safety_guard = self._make_safety_guard()
 
         self.ptp_action = ActionClient(self, PointToPoint, 'PTP_action')
+        self.sweep_limits_client = self.create_client(
+            GetParameters, 'dobot_trajectory_validation_server/get_parameters'
+        )
         self.homing_client = self.create_client(
             ExecuteHomingProcedure, 'dobot_homing_service'
         )
@@ -574,11 +610,17 @@ class DobotWebNode(Node):
     def _make_safety_guard(self):
         if SafetyGuard is None or load_safety_config is None:
             return None
+        path = self.vision_workspace_path or os.environ.get('DOBOT_VISION_WORKSPACE_PATH', '')
+        self.workspace_guard_error = ''
         try:
-            config = load_safety_config(self.vision_workspace_path)
+            config = default_safety_config() if self.auto_center_only and not path else load_safety_config(path)
+            if self.auto_center_only and path and not config.allow_real_motion:
+                self.workspace_guard_error = 'The configured workspace guard is missing or does not authorize real motion'
         except Exception as exc:
             self.get_logger().warn(f'Failed to load vision safety config: {exc}')
-            config = load_safety_config('')
+            config = default_safety_config()
+            if self.auto_center_only and path:
+                self.workspace_guard_error = f'Cannot load the configured workspace guard: {exc}'
         return SafetyGuard(
             workspace=config.workspace,
             dry_run=config.dry_run_default,
@@ -630,6 +672,9 @@ class DobotWebNode(Node):
             self._store_cv_image(cv_image, self.camera_compressed_topic, msg)
         except Exception as exc:
             self.get_logger().warn(f'Failed to convert compressed camera frame: {exc}')
+
+    def _hardware_interlock_callback(self, msg):
+        self.hardware_interlock_sample = (msg.data, time.monotonic())
 
     def _camera_info_callback(self, msg):
         try:
@@ -1038,7 +1083,8 @@ class DobotWebNode(Node):
 
     def _advance_startup(self):
         servo = getattr(self, 'visual_servo', None)
-        if self._visual_servo_owns_control() or (servo is not None and time.monotonic() < servo.enabled_until):
+        if (self._visual_servo_owns_control() or getattr(self, '_control_owner', '') == 'base_sweep'
+                or (servo is not None and time.monotonic() < servo.enabled_until)):
             return
         if not (self.require_integrated_startup and self.startup_auto):
             return
@@ -3093,12 +3139,83 @@ class DobotWebNode(Node):
             raise RuntimeError('Visual servo owns motion; press STOP first')
         if self._calibration_is_active():
             raise RuntimeError('Calibration owns motion; press STOP before manual movement')
+        if self._control_snapshot()['owner'] == 'base_sweep':
+            raise RuntimeError('The base sweep owns motion; press STOP first')
         with self._motion_admission_lock:
-            if self._visual_servo_owns_control() or self._control_snapshot()['state'] == 'FAULT':
+            control = self._control_snapshot()
+            if (self._visual_servo_owns_control() or control['state'] == 'FAULT'
+                    or control['owner'] == 'base_sweep'):
                 raise RuntimeError('Motion is reserved or faulted; inspect STOP and controller state')
             return self._send_move(payload)
 
-    def _send_move(self, payload):
+    def sweep_base(self):
+        """Rotate only J1 left, right, then return to the measured starting joints."""
+        if not self._safety().config.allow_real_motion or self.auto_center_only:
+            raise RuntimeError('โหมดปัจจุบันยังไม่อนุญาตให้หมุนฐาน')
+        if not self._motion_admission_lock.acquire(blocking=False):
+            raise RuntimeError('ระบบกำลังดำเนินคำสั่งเคลื่อนที่')
+        ticket = None
+        try:
+            if self._operation_is_active() or self._calibration_is_active():
+                raise RuntimeError('ระบบกำลังทำงาน กรุณารอก่อนหมุนฐาน')
+            with self._goal_lock:
+                if self._active_goal_handle is not None:
+                    raise RuntimeError('แขนกลกำลังเคลื่อนที่')
+            ticket = self._begin_control_operation('base_sweep')
+            if not self._motion_is_authorized():
+                raise RuntimeError('แขนกลยังไม่พร้อมหมุนฐาน กรุณาตรวจสถานะระบบ')
+
+            if not self.sweep_limits_client.service_is_ready():
+                raise ConnectionError('ระบบตรวจเส้นทางและขีดจำกัด J1 ยังไม่พร้อม')
+            request = GetParameters.Request()
+            request.names = ['axis_1_range', 'enable_collision_check']
+            limits, collision = self._wait_for_future(
+                self.sweep_limits_client.call_async(request), 2.0
+            ).values
+            if (limits.type != ParameterType.PARAMETER_INTEGER_ARRAY
+                    or len(limits.integer_array_value) != 2
+                    or collision.type != ParameterType.PARAMETER_BOOL
+                    or not collision.bool_value):
+                raise RuntimeError('ระบบตรวจเส้นทางหรือขีดจำกัด J1 ไม่พร้อมใช้งาน')
+            right_limit, left_limit = limits.integer_array_value
+            # The trajectory validator treats its limits as exclusive.
+            right, left = right_limit + 1.0, left_limit - 1.0
+            with self._goal_lock:
+                origin = list(self._latest_joints_deg or [])
+                received = self._latest_joints_time
+            if (received is None or time.monotonic() - received > 1.0
+                    or len(origin) != 4 or not all(map(math.isfinite, origin))
+                    or not right_limit < origin[0] < left_limit or right >= left):
+                raise RuntimeError('ไม่สามารถยืนยันตำแหน่งเริ่มต้นของแขนกลได้')
+            if not self._mark_control_running(ticket):
+                raise RuntimeError('หยุดการหมุนฐานแล้ว')
+
+            for label, target in (
+                ('ซ้าย', [left, *origin[1:]]),
+                ('ขวา', [right, *origin[1:]]),
+                ('กลับจุดเดิม', origin),
+            ):
+                if self._operator_cancel_event.is_set():
+                    raise RuntimeError('หยุดการหมุนฐานแล้ว')
+                if self._calibration_is_active() or not self._motion_is_authorized():
+                    raise RuntimeError('หยุดลำดับหมุนฐาน เพราะระบบไม่พร้อมเคลื่อนที่')
+                result = self._send_move({
+                    'motion_type': PointToPoint.Goal.MOTION_TYPE_MOVJ_ANGLE,
+                    'target_pose': target,
+                    'velocity_ratio': 0.15,
+                    'acceleration_ratio': 0.15,
+                }, wait_for_result=True)
+                if self._operator_cancel_event.is_set():
+                    raise RuntimeError('หยุดการหมุนฐานแล้ว')
+                if not result['accepted'] or result['status'] != GoalStatus.STATUS_SUCCEEDED:
+                    raise RuntimeError(f'ช่วง{label}ไม่สำเร็จ ลำดับการหมุนฐานหยุดแล้ว')
+            return {'success': True, 'message': 'หมุนซ้ายและขวา แล้วกลับตำแหน่งเดิมเรียบร้อย'}
+        finally:
+            if ticket is not None:
+                self._finish_control_operation(ticket)
+            self._motion_admission_lock.release()
+
+    def _send_move(self, payload, *, wait_for_result=False):
         target_pose = payload.get('target_pose')
         if not isinstance(target_pose, list) or len(target_pose) != 4:
             raise ValueError('target_pose must contain four numbers')
@@ -3132,13 +3249,15 @@ class DobotWebNode(Node):
 
         if not self.ptp_action.wait_for_server(timeout_sec=0.25):
             raise ConnectionError('PTP_action server is not available')
+        if wait_for_result and self._operator_cancel_event.is_set():
+            raise RuntimeError('หยุดการหมุนฐานแล้ว')
 
         future = self.ptp_action.send_goal_async(
             goal,
             feedback_callback=self._feedback_callback,
         )
         try:
-            goal_handle = self._wait_for_future(future, 5.0)
+            goal_handle = self._wait_for_future(future, 22.0 if wait_for_result else 5.0)
         except TimeoutError:
             self._fault_control_operation()
 
@@ -3161,6 +3280,18 @@ class DobotWebNode(Node):
             self._last_result = None
 
         result_future = goal_handle.get_result_async()
+        if wait_for_result:
+            try:
+                if self._operator_cancel_event.is_set():
+                    self.cancel_move()
+                result = self._wait_for_future(result_future, 65.0)
+            except Exception:
+                result_future.add_done_callback(self._result_callback)
+                self._fault_control_operation()
+                self.cancel_move()
+                raise
+            self._result_callback(result_future)
+            return {'accepted': True, 'status': int(result.status)}
         result_future.add_done_callback(self._result_callback)
 
         return {
@@ -3188,7 +3319,9 @@ class DobotWebNode(Node):
         if self._operation_is_active() or self._calibration_is_active():
             raise RuntimeError('Cannot HOME while an automatic operation is active; press STOP first')
         with self._motion_admission_lock:
-            if self._visual_servo_owns_control() or self.visual_servo.uncertain_motion:
+            if self._operation_is_active():
+                raise RuntimeError('Cannot HOME while an automatic operation is active; press STOP first')
+            if self.visual_servo.uncertain_motion:
                 raise RuntimeError('Inspect and resolve the visual servo stop before HOME')
             with self._goal_lock:
                 if self._active_goal_handle is not None:
@@ -3361,14 +3494,48 @@ class DobotWebNode(Node):
 def create_app(node):
     app = FastAPI(title='Dobot Web Interface')
     static_dir = Path(__file__).with_name('static')
+    release = {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in (Path(__file__), Path(getfile(VisualServoRuntime)), Path(getfile(AutoStation)),
+                     Path(getfile(AutoCenter)), static_dir / 'auto_center.html',
+                     static_dir / 'auto_center.js', static_dir / 'visual_servo.css')
+    }
+    auto_center_html = (static_dir / 'auto_center.html').read_text(encoding='utf-8')
+    for asset in ('auto_center.js', 'visual_servo.css'):
+        auto_center_html = auto_center_html.replace(
+            f'/static/{asset}"', f'/static/{asset}?v={release[asset][:16]}"')
 
     app.mount('/static', StaticFiles(directory=str(static_dir)), name='static')
+
+    def maintenance_credentials(request):
+        token = getattr(node, 'maintenance_token', '') or getattr(node, 'api_token', '')
+        authorization = request.headers.get('authorization', '')
+        supplied = ''
+        username = ''
+        if authorization.startswith('Bearer '):
+            supplied = authorization[7:]
+        elif authorization.startswith('Basic '):
+            try:
+                username, supplied = base64.b64decode(authorization[6:], validate=True).decode().split(':', 1)
+            except (ValueError, UnicodeError):
+                pass
+        maintenance_ok = (username == 'maintenance' or authorization.startswith('Bearer ')) and (
+            bool(token) and hmac.compare_digest(supplied.encode(), token.encode()))
+        return token, username, supplied, maintenance_ok
 
     @app.middleware('http')
     async def maintenance_access(request, call_next):
         # Match StaticFiles' normalized path; encoded dot/double-slash paths
         # must not bypass access checks on the maintenance assets.
         path = '/' + posixpath.normpath(request.scope['path']).lstrip('/')
+        if request.method == 'POST' and getattr(node, 'auto_center_only', False) and path not in {
+            '/api/visual_servo/center', '/api/visual_servo/station/check',
+            '/api/visual_servo/station/observe_home', '/api/visual_servo/station/commission',
+            '/api/visual_servo/station/invalidate', '/api/visual_servo/stop',
+            '/api/operator/stop', '/api/cancel', '/api/vision/cancel',
+        }:
+            return Response('This deployment admits motion through the commissioned Auto Center page',
+                            status_code=403)
         servo_command = request.method == 'POST' and path.startswith('/api/visual_servo/')
         if servo_command:
             origin = request.headers.get('origin')
@@ -3380,15 +3547,15 @@ def create_app(node):
                         '/api/vision/eye_in_hand/calibrate', '/api/workspace/proposal')
         ):
             return Response('Visual servo owns robot control; press STOP first', status_code=409)
-        # HOME is an operator command; retain the browser origin check even
-        # though it no longer requires Maintenance credentials.
-        if request.method == 'POST' and path == '/api/homing':
+        # These operator motion commands have the same browser origin check.
+        if request.method == 'POST' and path in ('/api/homing', '/api/operator/sweep'):
             origin = request.headers.get('origin')
             if origin and origin != str(request.base_url).rstrip('/'):
-                return Response('Cross-origin HOME request denied', status_code=403)
+                command = 'HOME' if path == '/api/homing' else 'base sweep'
+                return Response(f'Cross-origin {command} request denied', status_code=403)
         protected = path in ('/maintenance', '/static/maintenance.html', '/static/maintenance.js')
         protected = protected or (servo_command and path.endswith(
-            ('/enable', '/start', '/center', '/commission', '/invalidate')))
+            ('/enable', '/start', '/center', '/commission', '/invalidate', '/observe_home')))
         protected = protected or (request.method == 'POST' and (
             path.startswith('/api/calibration/') and not path.endswith('/abort')
             or path in ('/api/system/startup', '/api/move',
@@ -3396,17 +3563,7 @@ def create_app(node):
                         '/api/vision/calibration/auto', '/api/vision/calibration/test_point',
                         '/api/vision/eye_in_hand/calibrate', '/api/vision/eye_in_hand/test_pixel')))
         if protected:
-            token = getattr(node, 'maintenance_token', '') or getattr(node, 'api_token', '')
-            authorization = request.headers.get('authorization', '')
-            supplied = ''
-            username = ''
-            if authorization.startswith('Bearer '):
-                supplied = authorization[7:]
-            elif authorization.startswith('Basic '):
-                try:
-                    username, supplied = base64.b64decode(authorization[6:], validate=True).decode().split(':', 1)
-                except (ValueError, UnicodeError):
-                    supplied = ''
+            token, username, supplied, maintenance_ok = maintenance_credentials(request)
             internal = (request.method == 'POST' and path in ('/api/move', '/api/suction', '/api/gripper')
                         and username == 'dobot' and any(
                             candidate and hmac.compare_digest(supplied.encode(), candidate.encode())
@@ -3414,8 +3571,6 @@ def create_app(node):
                                               getattr(node, 'api_token', ''))))
             if not token and not internal:
                 return Response('Maintenance access is not configured', status_code=503)
-            maintenance_ok = (username == 'maintenance' or authorization.startswith('Bearer ')) and (
-                bool(token) and hmac.compare_digest(supplied.encode(), token.encode()))
             if not (internal or maintenance_ok):
                 return Response('Maintenance authentication required', status_code=401,
                                 headers={'WWW-Authenticate': 'Basic realm="Maintenance"'})
@@ -3424,7 +3579,7 @@ def create_app(node):
             if request.method == 'POST' and origin and origin != str(request.base_url).rstrip('/'):
                 return Response('Cross-origin maintenance request denied', status_code=403)
         response = await call_next(request)
-        if protected:
+        if protected or path == '/auto-center' or path.startswith('/api/visual_servo/center/'):
             response.headers['Cache-Control'] = 'no-store'
         return response
 
@@ -3442,11 +3597,17 @@ def create_app(node):
 
     @app.get('/auto-center', response_class=HTMLResponse)
     def auto_center_page():
-        return (static_dir / 'auto_center.html').read_text(encoding='utf-8')
+        return auto_center_html
 
     @app.get('/api/visual_servo/center/status')
-    def auto_center_status():
-        return _call_api(node.visual_servo.center_status)
+    def auto_center_status(request: Request):
+        token, _, _, maintenance_ok = maintenance_credentials(request)
+        authorization = 'authorized' if maintenance_ok else ('required' if token else 'unconfigured')
+        return {**_call_api(node.visual_servo.center_status), 'motion_authorization': authorization}
+
+    @app.get('/api/visual_servo/center/version')
+    def auto_center_version():
+        return release
 
     @app.post('/api/visual_servo/center')
     async def auto_center_start(request: Request):
@@ -3456,6 +3617,13 @@ def create_app(node):
     @app.post('/api/visual_servo/station/check')
     def station_check():
         return _call_api(node.auto_station.start)
+
+    @app.post('/api/visual_servo/station/observe_home')
+    async def station_observe_home(request: Request):
+        if not node.auto_center_only:
+            return Response('Use the station HOME procedure', status_code=403)
+        payload = await request.json()
+        return await run_in_threadpool(_call_api, node.auto_station.observe_operator_home, payload)
 
     @app.post('/api/visual_servo/station/commission')
     async def station_commission(request: Request):
@@ -3501,6 +3669,10 @@ def create_app(node):
     @app.post('/api/operator/stop')
     def api_operator_stop():
         return _call_api(node.operator_stop)
+
+    @app.post('/api/operator/sweep')
+    def api_operator_sweep():
+        return _call_api(node.sweep_base, busy_status=409)
 
     @app.post('/api/calibration/auto/{action}')
     def api_calibration_auto(action: str):

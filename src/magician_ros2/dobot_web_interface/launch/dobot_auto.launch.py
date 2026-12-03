@@ -1,6 +1,8 @@
+import os
+
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.actions import IncludeLaunchDescription
 from launch.actions import OpaqueFunction
 from launch.actions import SetEnvironmentVariable
@@ -17,6 +19,10 @@ def _truthy(value):
 def _maybe_start_bringup(context, *args, **kwargs):
     if not _truthy(LaunchConfiguration('start_bringup').perform(context)):
         return []
+    if os.environ.get('DOBOT_AUTO_CENTER_ONLY') == 'true':
+        # Keep the web process alive if the robot launch exits on USB loss.
+        return [ExecuteProcess(cmd=['ros2', 'launch', 'dobot_bringup',
+                                    'dobot_magician_control_system.launch.py'], output='screen')]
     bringup_launch = PathJoinSubstitution(
         [
             get_package_share_directory('dobot_bringup'),

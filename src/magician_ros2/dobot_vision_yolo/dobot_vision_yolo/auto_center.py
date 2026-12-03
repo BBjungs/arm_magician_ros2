@@ -84,7 +84,8 @@ class AutoCenter(AdaptiveIBVS):
         self.transition('DETECT_TARGET')
         obs = self.io.observe(0.)
         self.latest = obs
-        self.anchor = obs.tcp.copy()
+        if self.anchor is None:
+            self.anchor = obs.tcp.copy()
         self.transition('LOCK_TARGET')
         self.transition('AUTO_CENTER')
         columns, responses = [], []
@@ -93,6 +94,8 @@ class AutoCenter(AdaptiveIBVS):
         while True:
             error = obs.feature[:2] - obs.reference
             if np.max(np.abs(error)) <= TOLERANCE_PX:
+                if type(obs.sequence) is not int or obs.sequence < 1:
+                    raise CenterStop('CAMERA_TIMEOUT', 'Missing RGB frame sequence during convergence')
                 if previous_stable_pose is None:
                     previous_stable_pose = obs.tcp.copy()
                 if np.max(np.abs(obs.tcp - previous_stable_pose)) > .1:

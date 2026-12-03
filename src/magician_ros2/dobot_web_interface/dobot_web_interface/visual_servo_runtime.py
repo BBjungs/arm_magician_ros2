@@ -1,17 +1,21 @@
 """ROS/web transport for adaptive IBVS; all physical actions stay behind guards."""
 
+import json
 import os
 import threading
 import time
 from collections import deque
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 from ament_index_python.packages import get_package_share_directory
 from dobot_msgs.action import PointToPoint
 from dobot_msgs.srv import EvaluatePTPTrajectory
 
-from dobot_vision_yolo.auto_center import AutoCenter, CenterStop, MIN_STEP_MM, POSE_TOLERANCE
+from dobot_vision_yolo.auto_center import (
+    AutoCenter, CenterStop, MIN_STEP_MM, MOVE_TOLERANCE_MM, POSE_TOLERANCE, TOLERANCE_PX,
+)
 from dobot_vision_yolo.visual_servo_controller import (
     AdaptiveIBVS, Observation, SafeStop, ServoConfig, TargetTracker,
 )
@@ -47,8 +51,18 @@ class VisualServoRuntime:
         self.stamped_xyz = None
         self.joint_stamp = None
         self.station = None
-        self.setup_motion = ''
         self.station_lease = None
+        self.run_id = None
+        self.goal_index = 0
+
+    def _evidence(self, event, **fields):
+        if self.centering and self.run_id:
+            try:
+                data = dict(event=event, run_id=self.run_id, ros_stamp=self.ros_now(), **fields)
+                self.node.get_logger().info('[AUTO_CENTER_EVIDENCE] ' + json.dumps(data, allow_nan=False))
+            except Exception:
+                # Evidence collection must never interfere with stopping motion.
+                pass
 
     def stamped_tcp(self, msg):
         p = msg.pose.position
@@ -89,12 +103,14 @@ class VisualServoRuntime:
         return self.node.get_clock().now().nanoseconds / 1e9
 
     def _workspace_contains(self, pose, *, centering):
-        workspace = self.node._safety().config.workspace
+        contains = self.node._safety().config.workspace.contains
         if not centering:
-            return workspace.contains(pose)
+            return contains(pose)
+        if self.station is not None and getattr(self.node, 'auto_center_only', False):
+            contains = self.station.workspace_contains
         margin = self.config.center_stop_margin_mm
         xy_reserve = np.array([margin, margin, 0., 0.])
-        return workspace.contains(pose - xy_reserve) and workspace.contains(pose + xy_reserve)
+        return contains(pose - xy_reserve) and contains(pose + xy_reserve)
 
     def robot(self, allow_motion=False, centering=False, *, require_home=True,
               require_workspace=True, allow_startup=False):
@@ -139,7 +155,8 @@ class VisualServoRuntime:
             if not allow_motion and np.max(np.abs(tcp[:3] - stamped_xyz[0])) > .35:
                 raise CenterStop('FAULT', 'Stamped /dobot_TCP disagrees with the raw TCP pose')
         if require_workspace:
-            if not n._safety().config.allow_real_motion:
+            if not (n._safety().config.allow_real_motion
+                    or (centering and self.station_lease is not None and getattr(n, 'auto_center_only', False))):
                 raise SafeStop('Workspace safety config does not authorize real motion')
             if not self._workspace_contains(tcp, centering=centering):
                 raise CenterStop('WORKSPACE_LIMIT', 'Current TCP is outside workspace')
@@ -154,10 +171,14 @@ class VisualServoRuntime:
             if centering:
                 rgb, rgb_received = self.center_packet, self.center_received
         if centering:
-            if rgb_received is None or time.monotonic() - rgb_received > self.config.target_timeout_sec:
+            timeout = self.config.target_timeout_sec
+            if rgb_received is None or not 0 <= time.monotonic() - rgb_received <= timeout:
                 raise CenterStop('CAMERA_TIMEOUT', 'No fresh Auto Center RGB; check Orbbec and object fusion')
             if rgb.get('error') or not isinstance(rgb.get('detections'), list):
                 raise CenterStop('CAMERA_TIMEOUT', 'Invalid Auto Center RGB packet')
+            stamp = rgb.get('rgb_stamp')
+            if not isinstance(stamp, (int, float)) or not 0 <= self.ros_now() - stamp <= timeout:
+                raise CenterStop('CAMERA_TIMEOUT', 'RGB source timestamp is stale or invalid')
             return self._with_depth(rgb, packet, after_stamp)
         if received is None or not 0 <= time.monotonic() - received <= self.config.target_timeout_sec:
             raise SafeStop('RGB-D detection stream timed out')
@@ -190,9 +211,10 @@ class VisualServoRuntime:
             state = 'TARGET_LOST' if 'Target lost' in str(exc) else 'CAMERA_TIMEOUT'
             raise CenterStop(state, str(exc)) from exc
         depth = value[0][2]
-        if check_depth and np.isfinite(depth) and depth <= self.config.stop_depth_mm:
+        if check_depth and np.isfinite(depth) and depth <= tracker.config.stop_depth_mm:
             raise CenterStop('WORKSPACE_LIMIT', 'Measured depth is inside the non-contact boundary')
-        if check_depth and not np.isfinite(depth) and not self.rgb_only_commissioned:
+        if check_depth and not np.isfinite(depth) and not (
+                tracker.config.center_commissioned and tracker.config.center_allow_rgb_only):
             raise CenterStop('CAMERA_TIMEOUT', 'Fresh registered target depth is unavailable; verify depth or commission RGB-only operation')
         return value
 
@@ -213,13 +235,8 @@ class VisualServoRuntime:
                 raise SafeStop('Visual servo does not own robot control')
         if self.centering and self.station is not None:
             self._check_station_lease()
-        tcp, stamp = self.robot(allow_motion=allow_motion, centering=self.centering,
-                                require_home=self.setup_motion != 'HOME')
+        tcp, stamp = self.robot(allow_motion=allow_motion, centering=self.centering)
         packet = self.packet(centering=True) if self.centering else self.packet()
-        if self.setup_motion:
-            if not 0 <= self.ros_now() - packet.get('rgb_stamp', 0.) <= self.config.target_timeout_sec:
-                raise CenterStop('CAMERA_TIMEOUT', 'Fresh RGB is required during station setup')
-            return tcp, stamp
         # During a motion the same frame may be seen multiple times. Its source
         # age still has to be fresh, and target association must remain unique.
         probe = self.tracker.fork()
@@ -316,6 +333,26 @@ class VisualServoRuntime:
         finally:
             admission.release()
 
+    def _lock_center_target(self, payload, config, live):
+        tracker = TargetTracker(config, centering=True)
+        stamp = payload.get('rgb_stamp')
+        point = payload.get('point')
+        if point is not None:
+            point = np.asarray(point, dtype=float)
+            if point.shape != (2,) or not np.isfinite(point).all():
+                raise ValueError('Select a detected object in the current RGB preview')
+        if point is not None or stamp is not None:
+            with self.node._vision_lock:
+                selected = next((frame for frame in reversed(self.center_frames)
+                                 if frame.get('rgb_stamp') == stamp), None)
+            if selected is None or stamp > live['rgb_stamp']:
+                raise CenterStop('CAMERA_TIMEOUT', 'Target preview expired; select from the live RGB image')
+            if stamp != live['rgb_stamp']:
+                self._center_target(tracker, selected, point=point, check_depth=False)
+                point = None
+        self._center_target(tracker, live, point=point)
+        return tracker
+
     def _start_center(self, payload, generation):
         with self.lock:
             n = self.node
@@ -327,39 +364,24 @@ class VisualServoRuntime:
             if self.station is not None:
                 if payload.get('motion_authorized') is not True:
                     raise ValueError('Authorize motion with the workcell clear and physical E-STOP available')
-                if not self.station.started or self.station.session_fault:
-                    raise SafeStop(self.station.session_fault or 'Press START SYSTEM to review the station')
+                if getattr(n, 'auto_center_only', False) and any(payload.get(key) is not True for key in
+                        ('workspace_clear', 'estop_ready', 'interlock_ready')):
+                    raise ValueError('Confirm the workcell is clear, E-STOP is available and the hardware interlock is ready')
+                self.station.check_motion_interfaces()
+                self.station.check_interlock()
                 profile, config, poses = self.station.resolve_profile()
-                if (not n.ptp_action.server_is_ready() or not self.validator.service_is_ready()
-                        or not self.station.observation_validator.service_is_ready()):
-                    raise SafeStop('PTP or a trajectory validation service is offline')
                 tcp, _ = self.robot(centering=True, require_home=False, require_workspace=False)
-                config.check_geometry(tcp, tcp, centering=True)
-                if not self.node._homing_confirmed:
-                    reference = profile.get('reference_pose')
-                    if (os.environ.get('DOBOT_GUARDED_HOME') != '1' or reference is None
-                            or np.max(np.abs(tcp - reference)) > POSE_TOLERANCE):
-                        raise SafeStop('Automatic HOME requires the verified firmware HOME start pose; use the station HOME procedure')
-                self._start_worker(generation, TargetTracker(config, centering=True), config,
-                                   (profile, poses, fingerprint_profile(profile)), payload)
-                return {'accepted': True}
-            point = np.asarray(payload.get('point'), dtype=float)
-            if point.shape != (2,) or not np.isfinite(point).all():
-                raise ValueError('Select the object in the live RGB image')
+                self.station.check_center_position(tcp, config, poses)
+                tracker = self._lock_center_target(payload, config, self.packet(centering=True))
+                self._start_worker(generation, tracker, config,
+                                   (poses, fingerprint_profile(profile)))
+                return {'accepted': True, 'run_id': self.run_id}
             self._center_ready(at_observation=True)
-            with n._vision_lock:
-                selected = next((frame for frame in reversed(self.center_frames)
-                                 if frame.get('rgb_stamp') == payload.get('rgb_stamp')), None)
-            if selected is None:
-                raise ValueError('Select the target again on the latest RGB image')
-            tracker = TargetTracker(self.config, centering=True)
-            self._center_target(tracker, selected, point=point, check_depth=False)
-            live = self.packet(centering=True)
-            self._center_target(tracker.fork(), live)
+            tracker = self._lock_center_target(payload, self.config, self.packet(centering=True))
             self._start_worker(generation, tracker, self.config)
-            return {'accepted': True}
+            return {'accepted': True, 'run_id': self.run_id}
 
-    def _start_worker(self, generation, tracker, config, lease=None, selection=None):
+    def _start_worker(self, generation, tracker, config, lease=None):
         n = self.node
         with n._control_lock:
             if generation != self.stop_generation:
@@ -367,8 +389,9 @@ class VisualServoRuntime:
             ticket = n._begin_control_operation(OWNER)
             self.config = config
             self.station_lease = lease
-            self.setup_motion = 'CHECK_STATION' if lease else ''
             self.centering = True
+            self.run_id = uuid4().hex
+            self.goal_index = 0
             self.enabled_until = time.monotonic() + config.enable_timeout_sec
             self.controller = AutoCenter(config, self)
             self.controller.transition('CHECK_HARDWARE')
@@ -376,30 +399,21 @@ class VisualServoRuntime:
             self.pause_requested = False
             self.uncertain_motion = False
             self.stop_reason = ''
-        self.worker = threading.Thread(target=self._run, args=(ticket, selection), daemon=True)
+        self.worker = threading.Thread(target=self._run, args=(ticket,), daemon=True)
         self.worker.start()
 
     def _check_station_lease(self):
         if self.station.session_fault:
             raise CenterStop('FAULT', self.station.session_fault)
+        self.station.check_interlock()
         profile, _, _ = self.station.resolve_profile()
-        if self.station_lease is None or fingerprint_profile(profile) != self.station_lease[2]:
+        if self.station_lease is None or fingerprint_profile(profile) != self.station_lease[1]:
             raise CenterStop('COMMISSIONING_REQUIRED', 'Station profile changed during Auto Center')
 
-    def _setup_station(self, selection):
-        profile, poses, _ = self.station_lease
-        self.controller.transition('CHECK_STATION')
-        if not self.node._homing_confirmed:
-            self.setup_motion = 'HOME'
-            self.controller.transition('HOME')
-            self.wait_settled()
-            position = np.asarray(profile['reference_pose'])
-            self._validate_setup_move(position, homing=True)
-            self.move(position, self.config.velocity_ratio, self.config.acceleration_ratio)
-            with self.node._goal_lock:
-                self.node._homing_confirmed = True
-        self.setup_motion = 'AUTO_OBSERVATION'
+    def _setup_station(self):
+        poses, _ = self.station_lease
         self.controller.transition('AUTO_OBSERVATION')
+        self.controller.anchor = self.health()[0].copy()
         settled = self.wait_settled()
         packet = self._fresh_setup_frame(settled)
         tcp, _ = self.health()
@@ -410,32 +424,24 @@ class VisualServoRuntime:
             achieved, _ = self.health()
             self.controller.travel += float(np.linalg.norm(achieved[:2] - tcp[:2]))
             packet = self._fresh_setup_frame(settled)
-            # A preview selection cannot establish identity after a view change.
-            selection = None
-        point = None
-        if selection and selection.get('point') is not None:
-            point = np.asarray(selection['point'], dtype=float)
-            if point.shape != (2,) or not np.isfinite(point).all():
-                raise SafeStop('Select a detected object in the current RGB view')
-            with self.node._vision_lock:
-                old = next((item for item in reversed(self.center_frames)
-                            if item.get('rgb_stamp') == selection.get('rgb_stamp')), None)
-            if old is None:
-                raise SafeStop('Target selection expired; select from the latest preview')
-            self._center_target(self.tracker, old, point=point, check_depth=False)
-        self._center_target(self.tracker, packet)
+        self._center_target(self.tracker.fork(), packet)
         self.center_settled_at = settled
-        self.setup_motion = ''
 
-    def target_candidates(self, packet, config=None):
+    def target_candidates(self, packet, config=None, *, require_safe_depth=False):
         candidates = []
+        blocker = None
         for item in packet.get('detections', []):
+            tracker = TargetTracker(config or self.config, centering=True)
             try:
-                tracker = TargetTracker(config or self.config, centering=True)
-                self._center_target(tracker, dict(packet, detections=[item]), check_depth=False)
-            except SafeStop:
+                self._center_target(
+                    tracker, dict(packet, detections=[item]), check_depth=require_safe_depth)
+            except SafeStop as exc:
+                if getattr(exc, 'state', '') in ('WORKSPACE_LIMIT', 'CAMERA_TIMEOUT'):
+                    blocker = exc
                 continue
             candidates.append(item)
+        if require_safe_depth and not candidates:
+            raise blocker or CenterStop('TARGET_LOST', 'No eligible target in the live RGB image')
         return candidates
 
     def _choose_observation(self, current, poses, packet):
@@ -445,23 +451,21 @@ class VisualServoRuntime:
         if not compatible:
             raise CenterStop('WORKSPACE_LIMIT', 'No approved observation within the fixed-Z/R transit range')
         compatible.sort(key=lambda pose: np.linalg.norm(pose[:2] - current[:2]))
-        candidates = self.target_candidates(packet)
-        if candidates:
-            try:
-                self._validate_setup_move(current)
-                if not all(np.max(np.abs(np.asarray(item['center_pixel'])
-                                         - np.asarray(packet['image_size']) / 2)) <= 12.
-                           for item in candidates):
-                    for axis in np.eye(2):
-                        self._probe_target(current, axis * c.initial_probe_mm, current[2:])
-                return None
-            except SafeStop:
-                pass
+        fixed_zr = self.controller.anchor[2:]
+        feature, reference, *_ = self._center_target(self.tracker.fork(), packet)
+        try:
+            self._validate_setup_move(np.r_[current[:2], fixed_zr])
+            if np.max(np.abs(feature[:2] - reference)) > TOLERANCE_PX:
+                for axis in np.eye(2):
+                    self._probe_target(current, axis * c.initial_probe_mm, fixed_zr)
+            return None
+        except SafeStop:
+            pass
         for pose in compatible:
             distance = np.linalg.norm(pose[:2] - current[:2])
             if distance <= POSE_TOLERANCE or distance + .35 > c.max_travel_mm:
                 continue
-            candidate = np.r_[pose[:2], current[2:]]
+            candidate = np.r_[pose[:2], fixed_zr]
             try:
                 self._validate_setup_move(candidate)
                 return candidate
@@ -481,10 +485,12 @@ class VisualServoRuntime:
             time.sleep(.02)
         raise CenterStop('CAMERA_TIMEOUT', 'No fresh RGB frame after observation motion')
 
-    def _validate_setup_move(self, target, *, homing=False):
+    def _validate_setup_move(self, target):
         start, _ = self.health()
-        if homing and np.max(np.abs(start - target)) > POSE_TOLERANCE:
-            raise SafeStop('Guarded HOME is outside its verified start pose')
+        if not np.array_equal(self.controller.anchor[2:], target[2:]):
+            raise SafeStop('Observation transit must hold the measured Z/R setpoint')
+        feature, *_ = self._center_target(self.tracker.fork(), self.packet(centering=True))
+        self._check_move_depth(feature[2], start, target)
         if not self._workspace_contains(target, centering=True):
             raise SafeStop('Observation path exceeds the station workspace margin')
         self.config.check_geometry(start, target, centering=True)
@@ -498,13 +504,16 @@ class VisualServoRuntime:
         self.validated_start, self.validated_target = start, target.copy()
         self.validated_at = time.monotonic()
 
-    def _run(self, ticket, selection=None):
+    def _run(self, ticket):
         try:
             if not self.node._mark_control_running(ticket):
                 raise CenterStop('STOPPED', 'STOP arrived before START')
             if self.centering:
+                self._evidence('target_locked', rgb_stamp=self.tracker.stamps[0],
+                               pixel_error=(self.tracker.previous[0] - np.asarray(self.tracker.source[0]) / 2).tolist(),
+                               station_profile_sha256=self.station_lease[1] if self.station_lease else None)
                 if self.station is not None:
-                    self._setup_station(selection)
+                    self._setup_station()
                 else:
                     self.center_settled_at = self.wait_settled()
                     self._center_ready(at_observation=True)
@@ -531,10 +540,13 @@ class VisualServoRuntime:
             if self.pause_requested and not self.uncertain_motion and not self.centering:
                 self.controller.transition('PAUSED')
             self.node._finish_control_operation(ticket)
-            self.setup_motion = ''
             self.station_lease = None
             if self.centering:
                 summary = self.controller.status()
+                self._evidence('finished', state=summary['servo_state'], goal_count=self.goal_index,
+                               pixel_error=summary['pixel_error'], tcp_pose_mm_deg=summary['tcp_pose'],
+                               rgb_stamp=summary['rgb_stamp'], stable_frames=summary['stable_frames'],
+                               stop_unconfirmed=self.uncertain_motion, reason=self.controller.reason)
                 self.node.get_logger().info(
                     f"[AUTO_CENTER] {self.controller.state} "
                     f"corrections={summary['corrections']} stable_frames={summary['stable_frames']} "
@@ -651,6 +663,9 @@ class VisualServoRuntime:
                     reference, first_stamp, samples = pose, stamp, 0
                 samples += 1
                 if samples >= 3 and stamp - first_stamp >= duration:
+                    if after_result:
+                        self._evidence('tcp_settled', goal_index=self.goal_index,
+                                       tcp_pose_mm_deg=pose.tolist(), samples=samples, stopping=stopping)
                     return self.ros_now()
             time.sleep(.01)
         raise CenterStop('MOTION_TIMEOUT', 'Could not verify stationary robot feedback')
@@ -666,6 +681,8 @@ class VisualServoRuntime:
                 feature, reference, confidence, bbox, rgb, depth = self._center_target(
                     self.tracker, packet, settled_at)
                 self.last_packet = packet
+                self._evidence('rgb_observation', rgb_stamp=rgb, sequence=packet.get('sequence'),
+                               pixel_error=(feature[:2] - reference).tolist(), tcp_pose_mm_deg=tcp.tolist())
                 return Observation(feature, reference, tcp, rgb, depth, confidence, bbox,
                                    packet.get('sequence'))
             time.sleep(.01)
@@ -693,10 +710,8 @@ class VisualServoRuntime:
         if (self.ros_now() - stamp
                 > self.config.target_timeout_sec):
             raise CenterStop('CAMERA_TIMEOUT', 'Observation expired before path validation')
-        if self.centering and np.isfinite(observation.feature[2]):
-            reserve = np.linalg.norm(current[:2] - target[:2]) + self.config.center_stop_margin_mm
-            if observation.feature[2] <= self.config.stop_depth_mm + reserve:
-                raise CenterStop('WORKSPACE_LIMIT', 'Target depth leaves insufficient clearance for this move')
+        if self.centering:
+            self._check_move_depth(observation.feature[2], current, target)
         if self.centering and not np.array_equal(target[2:], self.controller.anchor[2:]):
             raise CenterStop('FAULT', 'Auto Center must hold the initial Z/R setpoint')
         try:
@@ -718,6 +733,11 @@ class VisualServoRuntime:
         self.validated_start = current.copy()
         self.validated_at = time.monotonic()
 
+    def _check_move_depth(self, depth, current, target):
+        reserve = np.linalg.norm(current[:2] - target[:2]) + self.config.center_stop_margin_mm
+        if np.isfinite(depth) and depth <= self.config.stop_depth_mm + reserve:
+            raise CenterStop('WORKSPACE_LIMIT', 'Target depth leaves insufficient clearance for this move')
+
     def move(self, target, velocity, acceleration):
         n = self.node
         current, _ = self.health()
@@ -727,16 +747,19 @@ class VisualServoRuntime:
                 or not np.array_equal(target, self.validated_target)
                 or np.linalg.norm(current - self.validated_start) > .15):
             raise SafeStop('Path validation expired or robot moved before dispatch')
-        if self.centering and not self.setup_motion and (self.controller.anchor is None
-                               or not np.array_equal(target[2:], self.controller.anchor[2:])):
-            raise CenterStop('FAULT', 'Fixed Z/R setpoint was not verified before dispatch')
+        if self.centering:
+            fixed_zr = None if self.controller.anchor is None else self.controller.anchor[2:]
+            if fixed_zr is None or not np.array_equal(target[2:], fixed_zr):
+                raise CenterStop('FAULT', 'Fixed Z/R setpoint was not verified before dispatch')
+            feature, *_ = self._center_target(self.tracker.fork(), self.packet(centering=True))
+            self._check_move_depth(feature[2], current, target)
         self.validated_at = float('-inf')  # A validation authorizes one dispatch only.
         if (not np.isfinite([velocity, acceleration]).all()
                 or not .01 <= velocity <= self.config.velocity_ratio
                 or not .01 <= acceleration <= self.config.acceleration_ratio):
             raise SafeStop('Invalid visual servo speed limits')
         goal = PointToPoint.Goal()
-        goal.motion_type = 100 if self.setup_motion == 'HOME' else 2
+        goal.motion_type = PointToPoint.Goal.MOTION_TYPE_MOVL_XYZ
         goal.target_pose = [float(v) for v in target]
         goal.velocity_ratio, goal.acceleration_ratio = float(velocity), float(acceleration)
         # Serialize dispatch with the shared STOP flag. A late acceptance is
@@ -755,6 +778,11 @@ class VisualServoRuntime:
             generation = self.stop_generation
             self.uncertain_motion = True
             future = n.ptp_action.send_goal_async(goal)
+
+        self.goal_index += 1
+        self._evidence('ptp_goal_submitted', goal_index=self.goal_index, motion_type=goal.motion_type,
+                       target_pose_mm_deg=list(goal.target_pose), start_tcp_mm_deg=current.tolist(),
+                       velocity_ratio=goal.velocity_ratio, acceleration_ratio=goal.acceleration_ratio)
 
         def accepted(done):
             try:
@@ -780,6 +808,7 @@ class VisualServoRuntime:
             raise
         if not handle.accepted:
             self.uncertain_motion = False
+            self._evidence('ptp_goal_rejected', goal_index=self.goal_index)
             raise SafeStop('PTP server rejected the guarded MOVL')
         # Do not rely on ordering between the future's callbacks and the waiting
         # thread: STOP must see the handle before the first motion health check.
@@ -806,6 +835,7 @@ class VisualServoRuntime:
             handle.cancel_goal_async()
             raise CenterStop('MOTION_TIMEOUT', 'Motion result timed out; control fault latched')
         result = result_future.result()
+        self._evidence('ptp_result', goal_index=self.goal_index, action_status=result.status)
         if result.status not in (4, 5, 6):
             raise SafeStop('Motion result is not terminal; control fault latched')
         with n._goal_lock:
@@ -819,13 +849,12 @@ class VisualServoRuntime:
             self.uncertain_motion = False
             if failure is not None:
                 raise failure
-            self.health()
+            pose, _ = self.health()
             if result.status != 4:
                 raise CenterStop('FAULT', 'PTP canceled before completing its move')
-            if self.setup_motion:
-                pose, _ = self.health()
-                if np.max(np.abs(pose - target)) > POSE_TOLERANCE:
-                    raise CenterStop('FAULT', 'Measured TCP did not reach the approved setup pose')
+            if (np.linalg.norm(pose[:2] - target[:2]) > MOVE_TOLERANCE_MM
+                    or np.max(np.abs(pose[2:] - target[2:])) > POSE_TOLERANCE):
+                raise CenterStop('FAULT', 'Measured TCP did not reach the commanded fixed-Z/R pose')
             return self.center_settled_at
         self.uncertain_motion = False
         if failure is not None:
@@ -871,8 +900,13 @@ class VisualServoRuntime:
         result = (self.controller.status() if self.centering or self.controller.state == 'STOPPED'
                   else {'servo_state': 'IDLE'})
         result.update(active=active, control=control, target_locked=active and self.tracker.previous is not None,
+                      run_id=self.run_id if self.centering else None,
                       mode='SIMULATION' if n.get_parameter('use_sim_time').value else 'HARDWARE',
                       motion_ready=n.ptp_action.server_is_ready(), blocker='')
+        if result['servo_state'] == 'CENTERED':
+            result['verified_pixel_error'] = result['pixel_error']
+            result['verified_tcp_pose'] = result['tcp_pose']
+            result['verified_rgb_stamp'] = result['rgb_stamp']
         with n._goal_lock:
             tcp, stamp = n._latest_tcp_pose, n._latest_tcp_pose_time
             connected = (tcp is not None and stamp is not None
@@ -893,18 +927,19 @@ class VisualServoRuntime:
         result.update(target_center=None, bbox=None, pixel_error=None, depth_mm=None)
         try:
             packet = self.packet(centering=True)
-            if not 0 <= self.ros_now() - packet.get('rgb_stamp', 0.) <= self.config.target_timeout_sec:
-                raise CenterStop('CAMERA_TIMEOUT', 'RGB source timestamp is stale')
-            result.update(rgb_stamp=packet['rgb_stamp'], image_size=packet['image_size'],
-                          preview_jpeg=packet['preview_jpeg'], candidates=[])
-            # Return only fresh, eligible boxes from the same exposure as the preview.
-            for item in packet['detections']:
-                try:
-                    value = self._center_target(TargetTracker(self.config, centering=True),
-                                                dict(packet, detections=[item]), check_depth=False)
-                except SafeStop:
-                    continue
-                result['candidates'].append({'bbox': value[3], 'center': value[0][:2].tolist()})
+            size = packet.get('image_size')
+            preview = packet.get('preview_jpeg')
+            if (not isinstance(preview, str) or not preview or not isinstance(size, list)
+                    or len(size) != 2 or not all(type(value) is int and value > 0 for value in size)):
+                raise CenterStop('CAMERA_TIMEOUT', 'RGB preview is missing or invalid')
+            result.update(
+                rgb_stamp=packet['rgb_stamp'], image_size=size, preview_jpeg=preview,
+                preview_valid_for_ms=max(
+                    0., (self.config.target_timeout_sec - (self.ros_now() - packet['rgb_stamp'])) * 1000.),
+                track_gate_px=self.config.track_gate_px,
+                candidates=[{'bbox': item['bbox'], 'center': item['center_pixel'],
+                             'class_name': item['class_name']}
+                            for item in self.target_candidates(packet)])
             if self.centering and self.tracker.previous is not None:
                 feature, reference, confidence, bbox, _, depth = self._center_target(
                     self.tracker.fork(), packet, check_depth=False)

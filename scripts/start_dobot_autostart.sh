@@ -8,6 +8,7 @@ cd "${DOBOT_WS_DIR}"
 : "${ORBBEC_WS:=${DOBOT_WS_DIR}}"
 : "${START_CAMERA:=true}"
 : "${DEVICE_WAIT_TIMEOUT_SEC:=45}"
+: "${DOBOT_AUTO_CENTER_ONLY:=false}"
 
 if [[ "${ROS_DISTRO}" != "jazzy" ]]; then
   echo "[BOOT] Refusing ROS distribution ${ROS_DISTRO}; Jazzy is required" >&2
@@ -164,16 +165,64 @@ wait_for_orbbec() {
   ORBBEC_SERIAL_NUMBER="${DETECTED_ORBBEC_SERIAL}"
 }
 
+detect_dobot_serial() {
+  local device sys_path vendor product
+  local -a candidates=()
+  for device in /dev/ttyUSB*; do
+    [[ -c "$device" && -r "$device" && -w "$device" ]] || continue
+    sys_path="$(readlink -f "/sys/class/tty/${device##*/}/device")" || continue
+    while [[ "$sys_path" == /sys/devices/* && ! -r "$sys_path/idVendor" ]]; do
+      sys_path="${sys_path%/*}"
+    done
+    [[ -r "$sys_path/idVendor" && -r "$sys_path/idProduct" ]] || continue
+    read -r vendor <"$sys_path/idVendor"
+    read -r product <"$sys_path/idProduct"
+    case "$vendor:$product" in
+      10c4:ea60|1a86:7523) candidates+=("$device") ;;
+    esac
+  done
+  (( ${#candidates[@]} == 1 )) || return 1
+  DOBOT_SERIAL_PORT="${candidates[0]}"
+}
+
 if [[ "${START_BRINGUP,,}" =~ ^(1|true|yes|on)$ ]]; then
-  wait_for_path "${DOBOT_SERIAL_PORT}" "Dobot serial device"
-  DOBOT_SERIAL_TARGET="$(readlink -f "${DOBOT_SERIAL_PORT}")"
-  if [[ ! -c "${DOBOT_SERIAL_TARGET}" ]]; then
-    echo "[BOOT] Dobot serial target is not a character device: ${DOBOT_SERIAL_TARGET}" >&2
-    exit 1
+  if [[ "$DOBOT_AUTO_CENTER_ONLY" == true ]]; then
+    DOBOT_SERIAL_PORT="${DOBOT_AUTO_CENTER_SERIAL_PORT:-}"
+    if [[ -z "$DOBOT_SERIAL_PORT" ]]; then
+      detect_dobot_serial || DOBOT_SERIAL_PORT=''
+    fi
+    if [[ ! -c "$DOBOT_SERIAL_PORT" || ! -r "$DOBOT_SERIAL_PORT" || ! -w "$DOBOT_SERIAL_PORT" ]]; then
+      export DOBOT_DOBOT_STARTUP_ERROR='No unique accessible Dobot serial adapter. Check power, USB, permissions and disconnect other compatible adapters, then restart the service.'
+      START_BRINGUP=false
+    fi
+  else
+    wait_for_path "${DOBOT_SERIAL_PORT}" "Dobot serial device"
+  fi
+  if [[ "$START_BRINGUP" != false ]]; then
+    DOBOT_SERIAL_TARGET="$(readlink -f "${DOBOT_SERIAL_PORT}")"
+    if [[ ! -c "${DOBOT_SERIAL_TARGET}" ]]; then
+      echo "[BOOT] Dobot serial target is not a character device: ${DOBOT_SERIAL_TARGET}" >&2
+      exit 1
+    fi
   fi
 fi
 if [[ "${START_CAMERA,,}" =~ ^(1|true|yes|on)$ ]]; then
-  wait_for_orbbec
+  if [[ "$DOBOT_AUTO_CENTER_ONLY" == true ]]; then
+    if detect_orbbec && [[ -z "$ORBBEC_SERIAL_NUMBER" || "$ORBBEC_SERIAL_NUMBER" == "$DETECTED_ORBBEC_SERIAL" ]]; then
+      ORBBEC_SERIAL_NUMBER="$DETECTED_ORBBEC_SERIAL"
+    else
+      export DOBOT_ORBBEC_STARTUP_ERROR='Expected one matching Orbbec RGB/depth device with a SuperSpeed depth link. Check USB 3 cabling, power and configured identity, then restart the service.'
+      START_CAMERA=false
+    fi
+  else
+    wait_for_orbbec
+  fi
+fi
+if [[ "$DOBOT_AUTO_CENTER_ONLY" == true ]]; then
+  STARTUP_AUTO=false
+  STARTUP_AUTO_RECALIBRATE=false
+  STARTUP_AUTO_MOTION=false
+  export DOBOT_AUTO_CENTER_ONLY
 fi
 
 echo "[BOOT] Workspace=${DOBOT_WS_DIR} ROS=jazzy"
@@ -325,32 +374,34 @@ while kill -0 "${stack_pid}" 2>/dev/null; do
         echo "[BOOT] Web readiness API is online with the required runtime schema"
         web_verified=true
       fi
-      if [[ "${status_payload}" == *'"robot_connected":true'* ]]; then
-        robot_verified=true
-      elif [[ "${robot_verified}" == true ]]; then
-        current_failure='Robot runtime connectivity was lost'
-      fi
-      if [[ -z "${current_failure}" && "${START_CAMERA,,}" =~ ^(1|true|yes|on)$ ]]; then
-        if [[ "${status_payload}" == *'"camera_health_fresh":true'* \
-              && "${status_payload}" == *'"rgb_fresh":true'* \
-              && ( "${status_payload}" == *'"depth_fresh":true'* \
-                || "${status_payload}" == *'"auto_center_rgb_only_commissioned":true'* ) ]]; then
-          camera_verified=true
-        elif [[ "${camera_verified}" == true ]]; then
-          current_failure='Camera health heartbeat or required image stream was lost'
-        elif (( SECONDS >= web_deadline )); then
-          current_failure='Camera health heartbeat and required image stream missed their readiness deadline'
+      if [[ "$DOBOT_AUTO_CENTER_ONLY" != true ]]; then
+        if [[ "${status_payload}" == *'"robot_connected":true'* ]]; then
+          robot_verified=true
+        elif [[ "${robot_verified}" == true ]]; then
+          current_failure='Robot runtime connectivity was lost'
         fi
-      fi
-      # Monitor the detector heartbeat. Invalid scene depth blocks production
-      # readiness but must not repeatedly restart the robot and operator UI.
-      if [[ -z "${current_failure}" && "${START_OBJECT_FUSION,,}" =~ ^(1|true|yes|on)$ ]]; then
-        if [[ "${status_payload}" == *'"vision_process_alive":true'* ]]; then
-          vision_verified=true
-        elif [[ "${vision_verified}" == true ]]; then
-          current_failure='Vision runtime status was lost'
-        elif (( SECONDS >= web_deadline )); then
-          current_failure='Vision runtime did not become ready before its deadline'
+        if [[ -z "${current_failure}" && "${START_CAMERA,,}" =~ ^(1|true|yes|on)$ ]]; then
+          if [[ "${status_payload}" == *'"camera_health_fresh":true'* \
+                && "${status_payload}" == *'"rgb_fresh":true'* \
+                && ( "${status_payload}" == *'"depth_fresh":true'* \
+                  || "${status_payload}" == *'"auto_center_rgb_only_commissioned":true'* ) ]]; then
+            camera_verified=true
+          elif [[ "${camera_verified}" == true ]]; then
+            current_failure='Camera health heartbeat or required image stream was lost'
+          elif (( SECONDS >= web_deadline )); then
+            current_failure='Camera health heartbeat and required image stream missed their readiness deadline'
+          fi
+        fi
+        # Monitor the detector heartbeat. Invalid scene depth blocks production
+        # readiness but must not repeatedly restart the robot and operator UI.
+        if [[ -z "${current_failure}" && "${START_OBJECT_FUSION,,}" =~ ^(1|true|yes|on)$ ]]; then
+          if [[ "${status_payload}" == *'"vision_process_alive":true'* ]]; then
+            vision_verified=true
+          elif [[ "${vision_verified}" == true ]]; then
+            current_failure='Vision runtime status was lost'
+          elif (( SECONDS >= web_deadline )); then
+            current_failure='Vision runtime did not become ready before its deadline'
+          fi
         fi
       fi
     elif [[ "${web_verified}" == true ]]; then

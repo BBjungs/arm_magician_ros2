@@ -1,16 +1,18 @@
 # Auto Station and Auto Center
 
-Open `/auto-center`. **START SYSTEM** checks the ROS graph, live device identity,
-firmware, pose, joints, alarms, HOME, camera and approved station profile. It sends
-no motion or actuator command. The status panel updates as read-only checks
-recover. Once the station is ready, the authorized operator clicks **AUTO CENTER**
+Open `/auto-center`. The station automatically checks the ROS graph, live
+hardware identity, firmware, TCP, joints, alarms, HOME, camera and saved
+profile. **RECHECK STATION** is available after a latched device fault and
+clears it only when live checks recover. These checks are read-only. Once the
+station is ready, the authorized operator clicks **AUTO CENTER**
 with the cell clear and physical E-STOP available. A single detected object is
 selected automatically. When several eligible objects are visible, choose one in
-the image. After an observation move the previous image selection expires. If
-the new view is ambiguous, select the target from that view and start again.
+the image. The runtime locks that target before any movement and checks its
+identity during a fixed-height observation move. Loss or ambiguity stops the
+run and requires a new start from a fresh preview.
 **STOP** remains accessible throughout.
 
-Set the Maintenance credential in Advanced Settings if the browser has no
+Enter the Maintenance token when prompted if the browser has no
 existing authenticated Maintenance session. Day-to-day operation requires no
 coordinates, camera orientation, gain, Jacobian, marker or transform. Mutating
 motion and commissioning endpoints retain operator authentication.
@@ -45,27 +47,24 @@ motion and commissioning endpoints retain operator authentication.
   budget. A new frame after verified settling establishes the target lock.
 - Auto Center adapts gain and damping using target confidence, Jacobian
   conditioning and measured response mismatch. The step limit shrinks nearer
-  the center. The measured Broyden update, travel limits and five fresh
+  the center. The measured Broyden update, travel limits and five consecutive
   frames within ±12 pixels on both axes still apply.
 
-Firmware HOME has its own physical trajectory. The production default leaves
-automatic firmware HOME disabled. A station may opt into it using
-`DOBOT_GUARDED_HOME=1` only after verifying the specific queued firmware HOME
-path, its initial/terminal pose and cancellation behavior with the operator.
-The runtime will dispatch it only from the recorded reference pose. The PTP
-server checks the same verified local profile, measured pose and firmware HOME
-endpoint, and requires queue completion and distinct stationary pose samples.
-A pose outside the approved HOME start needs the operator's existing HOME
-procedure. Legacy HOME acknowledgment alone does not prove rest. Software
-STOP for the action is separate from the physical E-STOP.
+Complete the station's separate operator HOME procedure before starting
+Auto Center. The web interface verifies the measured HOME endpoint at rest.
+Auto Center keeps Z/R fixed from its first XY motion through convergence.
+Software STOP for the action is separate from the physical E-STOP.
 
 ## First commissioning or a changed station
 
-1. Run START SYSTEM and resolve the checks displayed in Advanced Settings.
+1. Open Guided Commissioning and resolve the displayed blockers.
    See the [physical survey and acceptance procedure](auto-center-hardware.md)
    for measurement methods. The previous calibration workspace evidence may
    inform the survey. It carries no automatic approval for Auto Center,
    observation transit, or stopping.
+   Set `DOBOT_VISION_WORKSPACE_PATH` in the service environment to the existing
+   operator-approved workspace-guard YAML with real motion authorized. The
+   repository default keeps real motion disabled.
 2. With the cell isolated or under the station operator's physical controls,
    verify the full-arm and assembly envelope, soft workspace, workpiece and
    fixtures. Measure actual STOP, E-STOP and settling at the approved operating
@@ -73,20 +72,18 @@ STOP for the action is separate from the physical E-STOP.
    observations within the allowed reachability radius. If using RGB-only,
    verify clearance for the permitted workpieces without using target depth.
 3. At a verified stationary observation with a detectable target, open
-   Advanced Settings and enter the measured station limits and evidence
-   reference. **ตรวจแผน** checks the observed pose and candidate probe reach
-   through the existing IK/joint/collision validators. It sends no motion.
-   Repeat at a second approved view if needed. **บันทึกผลตรวจรับ** requires
-   attestation for the physical checks and saves each measured observation.
-   No YAML editing is needed. Before approving automatic HOME, separately
-   record evidence for the device's queued HOME and physical cancel trial
-   under the station operator's approved test procedure.
+   Guided Commissioning reads the robot/camera identities, RGB resolution, HOME
+   settings and TCP from the live station. Enter the measured envelope, stop
+   data, approved trial limits and evidence reference. **ตรวจ TCP และเส้นทาง Probe**
+   checks the observed pose and candidate probe reach through the existing
+   IK/joint/collision validators. After the physical checks, attest and use
+   **บันทึกผลตรวจรับ**. Repeat the plan check if the inputs or pose change.
 4. The service saves the versioned profile atomically in
    `~/.config/dobot/station_profile.yaml` by default. The service may set
    `DOBOT_STATION_PROFILE` to another persistent local path. Use the same path
    in the web and PTP processes. Keep permissions restricted to the station
-   account. Back up the file and physical evidence with the release. START SYSTEM
-   reloads the profile on subsequent starts. An expired graph lease, mismatched
+   account. Back up the file and physical evidence with the release. The service
+   reloads the profile automatically on subsequent starts. An expired graph lease, mismatched
    binding or invalidated record always blocks the next hardware run.
 5. During authorized acceptance, capture actual action goals, raw/stamped
    TCP, joint/alarm samples, Orbbec frames, stop distance/time and operator
@@ -96,29 +93,5 @@ STOP for the action is separate from the physical E-STOP.
    and interfaces but cannot silently resume movement. Resolve alarms, stop
    and physical reference faults before authorizing a new run.
 
-## Release and runtime checks
-
-Build a versioned overlay with `dobot_msgs`, `dobot_state_updater`,
-`dobot_motion`, `dobot_kinematics`, `dobot_vision_rgbd`,
-`dobot_vision_yolo` and `dobot_web_interface`. Deploy those packages together
-because the action interface adds the guarded HOME mode. Keep the prior release
-and the existing systemd environment for rollback. Use an authorized idle
-window and the existing service. Keep boot motion disabled.
-
-```bash
-source /opt/ros/jazzy/setup.bash
-source install/setup.bash
-source "$RELEASE/install/local_setup.bash"
-ros2 launch dobot_web_interface dobot_auto.launch.py --show-args
-ros2 interface show dobot_msgs/action/PointToPoint
-ros2 action info /PTP_action
-ros2 topic echo /dobot_hardware_identity --once
-ros2 service type /camera/get_device_info
-ros2 service type /dobot_observation_validation_service
-curl -fsS -X POST http://127.0.0.1:8080/api/visual_servo/station/check
-journalctl --user -u dobot-magician.service -b -n 100
-```
-
-Rollback restores the previous release overlay, startup environment and its
-profile copy while the cell is idle. The new station code does not convert the
-previous hand-entered servo settings into physical verification.
+Use the [Jetson Host deployment and acceptance runbook](auto-center-host.md)
+to build, activate and verify the service before hardware acceptance.

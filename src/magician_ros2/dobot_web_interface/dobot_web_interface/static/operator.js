@@ -6,6 +6,8 @@ const startButton = $('startButton');
 const stopButton = $('stopButton');
 const homeButton = $('homeButton');
 const homeFeedback = $('homeFeedback');
+const sweepButton = $('sweepButton');
+const sweepFeedback = $('sweepFeedback');
 const notice = $('notice');
 const annotatedCamera = $('annotatedCamera');
 const cameraPanel = $('cameraPanel');
@@ -17,6 +19,7 @@ let cameraPending = !annotatedCamera.complete;
 let cameraRetryAfter = 0;
 let startPending = false;
 let homePending = false;
+let sweepPending = false;
 let statusPending = false;
 let stopFailure = '';
 
@@ -32,7 +35,9 @@ async function request(path, body) {
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (response.status === 401 || response.status === 403) {
-    if (path === '/api/homing') throw new Error('ไม่สามารถส่งคำสั่ง Home ได้ กรุณาเปิดแดชบอร์ดจากที่อยู่ของระบบโดยตรง');
+    if (path === '/api/homing' || path === '/api/operator/sweep') {
+      throw new Error('ไม่สามารถส่งคำสั่งจากหน้านี้ได้ กรุณาเปิดแดชบอร์ดจากที่อยู่ของระบบโดยตรง');
+    }
     throw new Error('ต้องใช้สิทธิ์ Maintenance กรุณาเข้าสู่ระบบผ่านลิงก์ Maintenance แล้วลองอีกครั้ง');
   }
   const data = await response.json().catch(() => ({}));
@@ -114,23 +119,28 @@ function renderStatus(status) {
 
   const operation = status.operation || {};
   const control = status.control || { state: 'IDLE' };
-  $('operationState').textContent = operation.message || 'รอคำสั่ง';
+  $('operationState').textContent = control.owner === 'base_sweep'
+    ? (control.state === 'STOPPING' ? 'กำลังหยุดหมุนฐาน' : 'กำลังหมุนฐาน')
+    : operation.message || 'รอคำสั่ง';
   const progress = $('pickAllProgress');
   const pickAll = status.pick_all || {};
   const showProgress = jobSelect.value === 'pick_all' || operation.job === 'หยิบทั้งหมด';
   progress.hidden = !showProgress;
   progress.textContent = `หยิบทั้งหมด: ${pickAll.completed || 0} / ${pickAll.total || 0}`;
 
-  const canStart = status.ready === true && !operation.active && !startPending && !homePending;
+  const canStart = status.ready === true && !operation.active && !startPending && !homePending && !sweepPending;
   startButton.disabled = !canStart;
   const calibrationIdle = ['IDLE', 'FAULT', 'SAFE_STOP', 'COMMISSIONING_COMPLETE', 'DRY_RUN_COMPLETE',
     'CANDIDATE_VERIFIED', 'AWAITING_LIVE_VALIDATION', 'READY']
     .includes(status.automatic_calibration?.state || 'IDLE');
   const calibrationBusy = ['AUTO_CALIBRATING', 'STARTING', 'CAPTURING', 'LOADING',
     'CALIBRATING', 'SOLVING', 'VERIFYING', 'SAVING'].includes(status.calibration?.state);
-  homeButton.disabled = homePending || startPending || Boolean(operation.active)
+  homeButton.disabled = homePending || startPending || sweepPending || Boolean(operation.active)
     || Boolean(control.owner) || ['STARTING', 'RUNNING', 'STOPPING'].includes(control.state)
     || !calibrationIdle || calibrationBusy;
+  sweepButton.disabled = homeButton.disabled || control.state !== 'IDLE'
+    || status.motion_mode !== 'REAL'
+    || !status.checks?.some((check) => check.key === 'robot' && check.ok);
   $('homeHelp').textContent = homePending ? 'กำลังส่งคำสั่ง Home กรุณารอ'
     : startPending || operation.active || control.owner || ['STARTING', 'RUNNING', 'STOPPING'].includes(control.state)
       ? 'Home รอให้งานปัจจุบันหยุดก่อน · ใช้ STOP เพื่อหยุดงาน'
@@ -222,6 +232,7 @@ async function refreshStatus() {
     $('overallStatus').classList.add('not-ready');
     startButton.disabled = true;
     homeButton.disabled = true;
+    sweepButton.disabled = true;
     $('homeHelp').textContent = 'Home ใช้ไม่ได้ชั่วคราว: ขาดการเชื่อมต่อระบบ กำลังลองเชื่อมต่อใหม่';
     latestStatus = null;
     $('calibrationStateLabel').textContent = 'ขาดการเชื่อมต่อ';
@@ -320,6 +331,7 @@ startButton.addEventListener('click', async () => {
   startPending = true;
   startButton.disabled = true;
   homeButton.disabled = true;
+  sweepButton.disabled = true;
   try {
     const result = await request('/api/operator/start', {
       job: jobSelect.value,
@@ -354,6 +366,27 @@ homeButton.addEventListener('click', async () => {
     homePending = false;
     homeButton.textContent = 'Home · กลับจุดเริ่มต้น';
     homeButton.setAttribute('aria-busy', 'false');
+    refreshStatus();
+  }
+});
+
+sweepButton.addEventListener('click', async () => {
+  if (sweepButton.disabled || !latestStatus) return;
+  sweepPending = true;
+  sweepButton.setAttribute('aria-busy', 'true');
+  sweepFeedback.hidden = false;
+  sweepFeedback.classList.remove('error');
+  sweepFeedback.textContent = 'กำลังหมุนฐานตามลำดับ';
+  renderStatus(latestStatus);
+  try {
+    const result = await request('/api/operator/sweep');
+    sweepFeedback.textContent = result.message;
+  } catch (error) {
+    sweepFeedback.textContent = error.message;
+    sweepFeedback.classList.add('error');
+  } finally {
+    sweepPending = false;
+    sweepButton.setAttribute('aria-busy', 'false');
     refreshStatus();
   }
 });

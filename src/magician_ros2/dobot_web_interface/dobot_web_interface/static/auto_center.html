@@ -12,7 +12,7 @@
   <header>
     <a href="/">← หน้าควบคุม Dobot</a>
     <h1>Auto Center</h1>
-    <p>กด START SYSTEM เพื่อตรวจสถานี จากนั้นกด AUTO CENTER เมื่อพื้นที่ปลอดภัยและ E-STOP พร้อมใช้งาน</p>
+    <p>เลือกชิ้นงานแล้วกด AUTO CENTER เมื่อพื้นที่ปลอดภัยและ E-STOP พร้อมใช้งาน</p>
   </header>
   <div class="layout">
     <section aria-label="ภาพสดจากกล้อง RGB">
@@ -33,8 +33,6 @@
         <div><dt>TCP X / Y / Z / R</dt><dd id="tcp">—</dd></div>
         <div><dt>การเคลื่อนที่ล่าสุด ΔX / ΔY</dt><dd id="move">—</dd></div>
         <div><dt>จำนวน Correction</dt><dd id="corrections">—</dd></div>
-        <div><dt>Hardware / Motion Controller</dt><dd id="robot">—</dd></div>
-        <div><dt>Target Lock</dt><dd id="lock">—</dd></div>
         <div><dt>เฟรมต่อเนื่องในเกณฑ์ ±12 px</dt><dd id="stable">—</dd></div>
         <div><dt>Depth</dt><dd id="depth">—</dd></div>
       </dl>
@@ -42,37 +40,67 @@
     <section class="controls" aria-label="ควบคุม Auto Center">
       <h2 id="state" aria-live="polite">DISCONNECTED</h2>
       <p id="mode">—</p>
+      <ul class="readiness" aria-label="สถานะอุปกรณ์และสถานี">
+        <li id="robot"></li><li id="cameraStatus"></li><li id="motionStatus"></li>
+        <li id="stationStatus"></li><li id="lock"></li>
+      </ul>
       <p id="reason" role="status">กำลังตรวจสถานะ</p>
+      <p id="nextStep" hidden></p>
       <p id="station">รอข้อมูลสถานี</p>
+      <p id="runId" hidden></p>
+      <label id="credentials" hidden>Maintenance token
+        <input id="token" type="password" autocomplete="off">
+      </label>
+      <label id="authorizeMotion" hidden>
+        <input id="motionConfirmed" type="checkbox">
+        อนุญาตให้แขนจริงเคลื่อนที่รอบนี้ พื้นที่ว่าง E-STOP พร้อม และ Hardware Interlock ทำงาน
+      </label>
       <div class="buttons">
-        <button id="system">START SYSTEM</button>
         <button id="start" disabled>AUTO CENTER</button>
+        <button id="system" type="button" hidden>RECHECK STATION</button>
       </div>
       <p id="command" role="alert"></p>
-      <details>
-        <summary>Advanced Settings</summary>
-        <label>Maintenance token
-          <input id="token" type="password" autocomplete="off">
-        </label>
+      <details id="setup">
+        <summary>Guided Commissioning · ตรวจรับสถานี</summary>
+        <fieldset>
+          <legend>1. ตรวจฮาร์ดแวร์ที่ระบบพบ</legend>
+          <dl>
+            <dt>Dobot</dt><dd id="detectedRobot">—</dd>
+            <dt>Orbbec และความละเอียด RGB</dt><dd id="detectedCamera">—</dd>
+            <dt>TCP ปัจจุบันและตำแหน่ง HOME ที่ตั้งไว้</dt><dd id="detectedPose">—</dd>
+            <dt>ROS interfaces</dt><dd id="detectedInterfaces">—</dd>
+            <dt>Camera Parameters</dt><dd id="intrinsics">—</dd>
+            <dt>Station Profile</dt><dd id="profile">—</dd>
+          </dl>
+          <p id="discoveryStatus" role="status"></p>
+          <div id="observeHome" hidden>
+            <p>กดเริ่มตรวจ HOME ก่อนทำ HOME ด้วยขั้นตอนที่สถานีอนุมัติ ระบบจะอ่าน TCP เป็นเวลา 20 วินาที</p>
+            <button id="home" type="button" disabled>เริ่มตรวจ HOME จาก TCP</button>
+          </div>
+          <p>ให้ผู้ควบคุมทำ HOME ตามขั้นตอนสถานี แล้วนำแขนไปยังจุดสังเกตที่ตรวจพื้นที่แล้ว ระบบจะอ่าน TCP จากแขนโดยตรง</p>
+        </fieldset>
         <form id="commission">
-          <p>บันทึกค่าที่ตรวจรับและตำแหน่งแขนปัจจุบัน ระบบตรวจเส้นทางโดยไม่สั่งเคลื่อน</p>
+          <fieldset>
+          <legend>2. กรอกค่าที่วัดและขีดจำกัดที่อนุมัติแล้ว</legend>
           <label>เอกสารหลักฐานสถานี <input name="evidence" required></label>
           <label>ขอบเขตพื้นที่ต่ำสุด X Y Z (mm) <input name="free_volume_min_mm" required></label>
           <label>ขอบเขตพื้นที่สูงสุด X Y Z (mm) <input name="free_volume_max_mm" required></label>
           <div id="measurements"></div>
           <label><input name="center_allow_rgb_only" type="checkbox"> ตรวจรับการเคลื่อนที่ที่ระดับ Z คงที่เมื่อ depth หายแล้ว</label>
+          <button id="plan" type="submit" value="plan">ตรวจ TCP และเส้นทาง Probe</button>
+          <p id="planResult" role="status">ขั้นตอนนี้อ่านตำแหน่งและตรวจเส้นทางเท่านั้น</p>
+          </fieldset>
+          <fieldset>
+          <legend>3. ยืนยันผลตรวจจริงและบันทึก</legend>
           <label><input name="workspace_verified" type="checkbox"> ตรวจพื้นที่จริงและแนวเคลื่อนทั้งแขนแล้ว</label>
           <label><input name="mount_verified" type="checkbox"> ตรวจการติดตั้งกล้อง หัวดูด และสายแล้ว</label>
           <label><input name="stop_verified" type="checkbox"> ทดสอบ STOP และ E-STOP ตามค่าที่บันทึกแล้ว</label>
+          <label id="verifyInterlock" hidden><input name="interlock_verified" type="checkbox"> ทดสอบว่า Hardware Interlock ตัดการเคลื่อนที่ตามขั้นตอนสถานีแล้ว</label>
           <label><input name="observation_verified" type="checkbox"> ตรวจตำแหน่งปัจจุบันและทางเข้า X/Y ในพื้นที่ที่บันทึกแล้ว</label>
-          <label><input name="reference_verified" type="checkbox"> ตรวจ firmware HOME แบบเข้าคิวและการยกเลิกจริงจากตำแหน่งนี้แล้ว</label>
-          <div class="buttons">
-            <button type="submit" value="plan">ตรวจแผน</button>
-            <button type="submit" value="save">บันทึกผลตรวจรับ</button>
-            <button id="invalidate" type="button">ยกเลิกโปรไฟล์เมื่อสถานีเปลี่ยน</button>
-          </div>
+          <button id="saveProfile" type="submit" value="save" disabled>บันทึกผลตรวจรับ</button>
+          </fieldset>
+          <button id="invalidate" type="button">ยกเลิกโปรไฟล์เมื่อสถานีเปลี่ยน</button>
         </form>
-        <pre id="stationDetail"></pre>
       </details>
     </section>
   </div>

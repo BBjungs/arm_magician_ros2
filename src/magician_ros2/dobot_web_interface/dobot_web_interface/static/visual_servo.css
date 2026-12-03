@@ -29,5 +29,12 @@ button:focus-visible, a:focus-visible, input:focus-visible { outline: 3px solid 
 #reason { overflow-wrap: anywhere; }
 .auto-center { padding-bottom: 72px; }
 .auto-center .buttons { grid-template-columns: 1fr; }
+.auto-center .readiness { list-style: none; display: flex; flex-wrap: wrap; gap: 8px; padding: 0; }
+.auto-center .readiness li { border: 1px solid #516575; border-radius: 6px; padding: 4px 8px; font-size: .78rem; }
+.auto-center .readiness [data-ready="true"] { border-color: #7cffa2; color: #a5ffc0; }
+.auto-center fieldset { min-width: 0; padding: 12px; }
+.auto-center input[type="number"], .auto-center input:not([type]) { display: block; width: 100%; padding: 6px; }
+.auto-center #measurements { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 10px; }
+.auto-center #runId { overflow-wrap: anywhere; font-size: .8rem; }
 .auto-center #stop { position: fixed; right: 20px; bottom: 16px; z-index: 2; min-width: 100px; }
 @media (max-width: 850px) { .layout { grid-template-columns: 1fr; } main { padding: 12px; } }

@@ -87,6 +87,22 @@ def test_preview_gap_restarts_centered_frame_count():
     assert motion.observations == 7
 
 
+def test_centered_verification_requires_frame_sequence():
+    motion = MeasuredMotion(np.eye(2), error=(0., 0.))
+    observe = motion.observe
+
+    def unsequenced(stamp):
+        observation = observe(stamp)
+        observation.sequence = None
+        return observation
+
+    motion.observe = unsequenced
+    center = AutoCenter(ServoConfig(), motion)
+    with pytest.raises(CenterStop, match='Missing RGB frame sequence'):
+        center.run()
+    assert center.stable_frames == 0 and not motion.moves
+
+
 def test_singular_jacobian_stops_after_identification():
     motion = MeasuredMotion([[4, 8], [2, 4]])
     center = AutoCenter(ServoConfig(), motion)

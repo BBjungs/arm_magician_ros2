@@ -62,13 +62,16 @@
             <strong id="operationState">รอคำสั่ง</strong>
             <span id="pickAllProgress" class="progress" hidden>หยิบทั้งหมด: 0 / 0</span>
           </div>
-          <div class="buttons job-buttons" role="group" aria-label="ควบคุมงานและกลับจุดเริ่มต้น">
+          <div class="buttons job-buttons" role="group" aria-label="ควบคุมงานและแขนกล">
             <button id="startButton" class="start" type="button" disabled>เริ่มทำงาน</button>
             <button id="homeButton" class="home" type="button" aria-describedby="homeHelp" disabled>Home · กลับจุดเริ่มต้น</button>
             <button id="stopButton" class="stop" type="button">STOP · หยุด</button>
+            <button id="sweepButton" class="home" type="button" aria-describedby="sweepHelp" disabled>ซ้ายสุด → ขวาสุด → จุดเดิม</button>
           </div>
           <p id="homeHelp" class="notice">Home จะกลับจุดเริ่มต้นแล้วไปจุดสังเกต · กดได้เมื่อไม่มีงานหรือการคาลิเบรตกำลังทำงาน</p>
           <p id="homeFeedback" class="notice" role="status" aria-live="polite" hidden></p>
+          <p id="sweepHelp" class="notice">หมุนเฉพาะฐาน (J1) ใกล้ขีดจำกัดของระบบ แล้วกลับตำแหน่งก่อนกด</p>
+          <p id="sweepFeedback" class="notice" role="status" hidden></p>
           <p id="notice" class="notice" aria-live="polite">กำลังตรวจสอบสถานะระบบ</p>
         </section>
 
@@ -124,7 +127,7 @@
       </div>
 
     </main>
-    <script src="/static/operator.js?v=20261106-camera-1" defer></script>
+  <script src="/static/operator.js?v=base-sweep-1" defer></script>
 <script src="/static/workspace.js" defer></script>
 <script src="/static/object_calibration.js" defer></script>
   </body>

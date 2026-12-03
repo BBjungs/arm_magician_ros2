@@ -1,5 +1,6 @@
 from concurrent.futures import Future
 from dataclasses import asdict, replace
+import json
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 import threading
@@ -10,6 +11,7 @@ import pytest
 import yaml
 
 from dobot_vision_yolo.visual_servo_controller import SafeStop, ServoConfig, TargetTracker
+from dobot_web_interface.auto_station import AutoStation
 from dobot_web_interface.visual_servo_runtime import VisualServoRuntime
 from dobot_web_interface.web_interface import DobotWebNode
 
@@ -26,7 +28,8 @@ def runtime(tmp_path, monkeypatch):
     monkeypatch.setenv('MAGICIAN_TOOL', 'suction_cup')
     n = SimpleNamespace(_goal_lock=threading.RLock(), _integration_lock=threading.RLock(),
         _control_lock=threading.RLock(), _vision_lock=threading.RLock(),
-        _motion_admission_lock=threading.Lock(),
+        _motion_admission_lock=threading.Lock(), _frame_condition=threading.Condition(),
+        _latest_camera_intrinsics=None, _latest_camera_intrinsics_time=None,
         _latest_tcp_pose=[220., 0., 160., 0.], _latest_joints_deg=[0., 30., 30., 0.],
         _latest_tcp_pose_time=time.monotonic(), _latest_joints_time=time.monotonic(),
         _active_goal_handle=None, _homing_confirmed=True, _alarm_codes=[],
@@ -277,6 +280,71 @@ def test_center_refuses_simulation_clock(runtime):
     runtime.node.ptp_action.send_goal_async.assert_not_called()
 
 
+def configure_station(runtime, tmp_path):
+    payload = configure_center(runtime)
+    runtime.center_packet['preview_jpeg'] = 'preview'
+    station = AutoStation(runtime.node, runtime, tmp_path / 'station.yaml')
+    station.binding, station.graph_stamp = {}, time.monotonic()
+    station.resolve_profile = Mock(return_value=(
+        {'status': 'VERIFIED'}, runtime.config, [np.array(runtime.node._latest_tcp_pose)]))
+    runtime.station = station
+    return dict(payload, motion_authorized=True)
+
+
+@pytest.mark.parametrize('block', ['PTP', 'observation', 'HOME', 'workspace', 'target', 'depth', 'stale'])
+def test_station_status_and_start_report_the_same_guard(runtime, tmp_path, block):
+    payload = configure_station(runtime, tmp_path)
+    runtime.station.observation_validator = Mock(service_is_ready=Mock(return_value=True))
+    assert runtime.center_status()['station']['checks']['AUTO_CENTER_READY']
+    if block == 'PTP':
+        runtime.node.ptp_action.server_is_ready.return_value = False
+    if block == 'observation':
+        runtime.station.observation_validator.service_is_ready.return_value = False
+    if block == 'HOME':
+        runtime.node._homing_confirmed = False
+    if block == 'workspace':
+        runtime.node._safety = lambda: SimpleNamespace(config=SimpleNamespace(allow_real_motion=False))
+    if block == 'target':
+        runtime.center_packet['detections'] = []
+    if block == 'depth':
+        profile, config, poses = runtime.station.resolve_profile()
+        runtime.station.resolve_profile.return_value = (
+            profile, replace(config, center_allow_rgb_only=False), poses)
+        runtime.center_packet['registered_depth'] = False
+    if block == 'stale':
+        runtime.center_packet['rgb_stamp'] = 1.
+    status = runtime.center_status()
+    assert not status['station']['checks']['AUTO_CENTER_READY']
+    assert status['blocker']
+    if block == 'stale':
+        assert 'preview_jpeg' not in status
+    with pytest.raises(SafeStop):
+        runtime.start_center(payload)
+    runtime.node.ptp_action.send_goal_async.assert_not_called()
+
+
+def test_station_locks_selected_object_before_any_motion(runtime, tmp_path, monkeypatch):
+    payload = configure_station(runtime, tmp_path)
+    runtime.center_packet['detections'].append({
+        **runtime.center_packet['detections'][0], 'bbox': [380., 220., 420., 260.],
+        'center_pixel': [400., 240.],
+    })
+    worker = Mock()
+    monkeypatch.setattr(runtime, '_start_worker', worker)
+    with pytest.raises(SafeStop, match='ambiguous'):
+        runtime.start_center({'motion_authorized': True})
+    worker.assert_not_called()
+    old = runtime.center_packet
+    moved = {**old['detections'][0], 'bbox': [306., 221., 347., 261.],
+             'center_pixel': [326., 241.]}
+    runtime.center_packet = dict(old, rgb_stamp=10.1, detections=[moved, old['detections'][1]])
+    monkeypatch.setattr(runtime, 'ros_now', lambda: 10.1)
+    assert runtime.start_center(payload)['accepted']
+    tracker = worker.call_args.args[1]
+    np.testing.assert_array_equal(tracker.previous[0], [326., 241.])
+    runtime.node.ptp_action.send_goal_async.assert_not_called()
+
+
 @pytest.mark.parametrize('failure', ['raw', 'stamped', 'alarm', 'camera', 'validator'])
 def test_center_disconnected_or_stale_feedback_blocks_admission(runtime, failure):
     payload = configure_center(runtime)
@@ -295,21 +363,30 @@ def test_center_disconnected_or_stale_feedback_blocks_admission(runtime, failure
     runtime.node.ptp_action.send_goal_async.assert_not_called()
 
 
-@pytest.mark.parametrize('outcome', ['success', 'rejected', 'timeout', 'target_lost', 'stop'])
+@pytest.mark.parametrize('outcome', ['success', 'tcp_mismatch', 'rejected', 'timeout', 'target_lost', 'stop'])
 def test_center_action_results_and_stop(runtime, outcome):
     from dobot_vision_yolo.auto_center import AutoCenter, CenterStop
     target = prepare_motion(runtime)
     configure_center(runtime)
     runtime.centering = True
+    runtime.run_id = 'test-run'
+    logger = Mock()
+    runtime.node.get_logger = lambda: logger
     runtime.controller = AutoCenter(runtime.config, runtime)
     runtime.controller.anchor = runtime.validated_start.copy()
     runtime.tracker = TargetTracker(runtime.config, centering=True)
     runtime.config = replace(runtime.config, motion_timeout_sec=.06)
-    settled = Mock(return_value=10.25)
+    def settle(**kwargs):
+        if outcome == 'success':
+            runtime.node._latest_tcp_pose = target.tolist()
+            runtime.stamped_xyz = (target[:3], 10., 'magician_base_link')
+        return 10.25
+
+    settled = Mock(side_effect=settle)
     runtime.wait_settled = settled
     terminal = Future()
-    if outcome == 'success':
-        terminal.set_result(SimpleNamespace(status=4))
+    if outcome in ('success', 'tcp_mismatch'):
+        terminal.set_result(SimpleNamespace(status=4, result=SimpleNamespace(achieved_pose=target)))
     handle = Mock(accepted=outcome != 'rejected', get_result_async=Mock(return_value=terminal))
     response = Future()
     response.set_result(handle)
@@ -338,6 +415,15 @@ def test_center_action_results_and_stop(runtime, outcome):
         assert list(goal.target_pose) == target.tolist()
         assert goal.velocity_ratio == goal.acceleration_ratio == .1
         settled.assert_called_once_with(after_result=True, stopping=False)
+        events = [json.loads(call.args[0].split('] ', 1)[1])
+                  for call in logger.info.call_args_list]
+        assert [event['event'] for event in events] == ['ptp_goal_submitted', 'ptp_result']
+        assert events[0]['run_id'] == 'test-run'
+        assert events[0]['target_pose_mm_deg'] == target.tolist()
+        assert events[1]['action_status'] == 4
+    elif outcome == 'tcp_mismatch':
+        with pytest.raises(SafeStop, match='Measured TCP did not reach'):
+            runtime.move(target, .1, .1)
     else:
         with pytest.raises(SafeStop):
             runtime.move(target, .1, .1)
@@ -345,3 +431,15 @@ def test_center_action_results_and_stop(runtime, outcome):
     if outcome in ('target_lost', 'stop'):
         handle.cancel_goal_async.assert_called()
         settled.assert_called_once_with(after_result=True, stopping=True)
+
+
+@pytest.mark.parametrize('confirmation', ['workspace_clear', 'estop_ready', 'interlock_ready'])
+def test_inspection_requires_fresh_operator_motion_confirmation(runtime, tmp_path, confirmation):
+    payload = configure_station(runtime, tmp_path)
+    runtime.node.auto_center_only = True
+    payload.update(workspace_clear=True, estop_ready=True, interlock_ready=True)
+    del payload[confirmation]
+    with pytest.raises(ValueError, match='E-STOP'):
+        runtime.start_center(payload)
+    runtime.station.resolve_profile.assert_not_called()
+    runtime.node.ptp_action.send_goal_async.assert_not_called()

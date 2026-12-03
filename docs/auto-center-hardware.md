@@ -46,11 +46,11 @@ motion latches a control fault. A new run learns a new local Jacobian.
 
 ## Commissioning and hardware acceptance
 
-Hardware Auto Center defaults to blocked. Copy
-[the uncommissioned trial template](../config/auto-center-commissioning.example.yaml)
-to a station-specific file outside the source release. The template allows at
-most one admitted probe once the station is commissioned. Its ratios and
-clearance are proposed settings and require station review.
+Hardware Auto Center defaults to blocked. Use Guided Commissioning to record
+the approved measurements. The
+[uncommissioned trial template](../config/auto-center-commissioning.example.yaml)
+illustrates a one-probe trial. Its proposed ratios and clearance require station
+review and operator measurements before use.
 
 1. With power isolated as appropriate, survey and record the free-volume box in
    robot-base millimetres. Include actual table and fixture heights, the
@@ -94,56 +94,6 @@ clearance are proposed settings and require station review.
 
 ## Rollback-capable deployment and inspection
 
-Build a versioned overlay from a dedicated release checkout with the existing
-Jazzy workspace install as underlay. Keep the previous unit environment and
-previous source/install available, including the original checkout when the
-underlay uses symlink installs. Avoid concurrent production launches.
-
-```bash
-source /opt/ros/jazzy/setup.bash
-source /home/jetson/arm_magician_ws/install/setup.bash
-# Run in the release checkout. Choose a new persistent path for RELEASE.
-colcon --log-base "$RELEASE/log" build --base-paths src/magician_ros2 \
-  --build-base "$RELEASE/build" --install-base "$RELEASE/install" \
-  --allow-overriding dobot_vision_yolo dobot_vision_rgbd dobot_motion dobot_web_interface \
-  --packages-select dobot_vision_yolo dobot_vision_rgbd dobot_motion dobot_web_interface
-source "$RELEASE/install/local_setup.bash"
-ros2 launch dobot_web_interface dobot_auto.launch.py --show-args
-```
-
-The existing `dobot-magician.service` uses `config/dobot-autostart.env`.
-During an authorized idle-cell deployment, use the updated startup script and
-set `DOBOT_RELEASE_SETUP` to the versioned `install/local_setup.bash`.
-Set `DOBOT_VISUAL_SERVO_CONFIG` to the reviewed station file and configure
-`DOBOT_MAINTENANCE_TOKEN` using the station's secure environment. Keep
-`STARTUP_AUTO_MOTION=false`, `STARTUP_AUTO_RECALIBRATE=false`,
-`MAGICIAN_TOOL=suction_cup` and the Orbbec/object-fusion launch enabled. For an
-Auto Center-only station, use `STARTUP_AUTO=false` to keep the separate
-calibrated startup workflow idle. Restart the existing user unit once approved.
-
-```bash
-systemctl --user restart dobot-magician.service
-systemctl --user status dobot-magician.service
-journalctl --user -u dobot-magician.service -b -n 100 --no-pager
-ros2 action info /PTP_action
-ros2 interface show dobot_msgs/action/PointToPoint
-ros2 topic info /dobot_pose_raw
-ros2 topic info /dobot_TCP
-ros2 topic info /joint_states
-ros2 topic info /dobot_joint_states
-ros2 topic info /dobot_alarms
-ros2 topic hz /camera/color/image_raw
-ros2 topic hz /dobot_vision/auto_center_rgb
-ros2 service type /dobot_visual_servo_validation_service
-ros2 service type /dobot_homing_service
-curl -fsS http://127.0.0.1:8080/auto-center -o /tmp/dobot-auto-center.html
-curl -fsS http://127.0.0.1:8080/api/visual_servo/center/status | python3 -c \
-  'import json, sys; s=json.load(sys.stdin); s.pop("preview_jpeg", None); print(s)'
-```
-
-A settings or code rollback should take place with the cell idle or safely
-isolated. Restore the previous service environment and startup script/release,
-then restart the same unit. Inspect package prefixes, the runtime status and the
-journal before re-authorizing motion. Archive `[AUTO_CENTER]` and PTP logs
-with the station's hardware evidence. The template and software regression
-tests carry no measured stopping distance, stopping time or hardware result.
+Use the [Jetson Host runbook](auto-center-host.md) to build the overlay, verify
+the service and browser assets, inspect the live ROS graph and record each
+supervised acceptance case by Run ID.

@@ -1,8 +1,11 @@
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from action_msgs.msg import GoalStatus
+from rcl_interfaces.msg import ParameterType, ParameterValue
 
 from dobot_web_interface.web_interface import DobotWebNode
 from dobot_web_interface.web_interface import create_app
@@ -195,3 +198,54 @@ def test_operator_is_default_and_engineer_page_is_removed():
     assert '/api/operator/status' in routes
     assert '/api/operator/start' in routes
     assert '/api/operator/stop' in routes
+    assert '/api/operator/sweep' in routes
+    assert 'id="sweepButton"' in routes['/']()
+
+
+@pytest.mark.parametrize('outcome, expected_j1', [
+    ('success', [79.0, -64.0, 12.5]),
+    ('rejected', [79.0, -64.0]),
+    ('aborted', [79.0, -64.0]),
+    ('stopped', [79.0]),
+    ('stale', []),
+])
+def test_base_sweep_uses_live_limits_and_waits_for_each_leg(outcome, expected_j1):
+    node = _node_for_operator_status()
+    node.auto_center_only = False
+    node._motion_admission_lock = threading.Lock()
+    node._goal_lock = threading.Lock()
+    node._operation_is_active = lambda: False
+    node._motion_is_authorized = lambda: True
+    node._active_goal_handle = None
+    node._latest_joints_deg = [12.5, 30.0, 40.0, 5.0]
+    node._latest_joints_time = time.monotonic() - (2 if outcome == 'stale' else 0)
+    limits = SimpleNamespace(values=[
+        ParameterValue(type=ParameterType.PARAMETER_INTEGER_ARRAY, integer_array_value=[-65, 80]),
+        ParameterValue(type=ParameterType.PARAMETER_BOOL, bool_value=True),
+    ])
+    node.sweep_limits_client = Mock()
+    node._wait_for_future = Mock(return_value=limits)
+    dispatched = []
+
+    def send_move(payload, *, wait_for_result):
+        assert wait_for_result
+        assert node._control_snapshot()['owner'] == 'base_sweep'
+        dispatched.append(payload['target_pose'])
+        if outcome == 'stopped':
+            node._request_control_stop()
+            node._acknowledge_control_stop()
+        if outcome == 'rejected' and len(dispatched) == 2:
+            return {'accepted': False}
+        if outcome == 'aborted' and len(dispatched) == 2:
+            return {'accepted': True, 'status': GoalStatus.STATUS_ABORTED}
+        return {'accepted': True, 'status': GoalStatus.STATUS_SUCCEEDED}
+
+    node._send_move = send_move
+    if outcome == 'success':
+        assert node.sweep_base()['success']
+    else:
+        with pytest.raises(RuntimeError):
+            node.sweep_base()
+    assert dispatched == [[j1, 30.0, 40.0, 5.0] for j1 in expected_j1]
+    assert node._control_snapshot()['state'] == 'IDLE'
+    assert not node._motion_admission_lock.locked()

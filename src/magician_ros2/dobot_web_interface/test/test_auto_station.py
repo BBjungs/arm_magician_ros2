@@ -1,8 +1,10 @@
 from dataclasses import asdict
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock
 import time
 
+import numpy as np
 import pytest
 
 from dobot_vision_yolo.visual_servo_controller import SafeStop, ServoConfig
@@ -92,3 +94,101 @@ def test_start_system_is_read_only(tmp_path):
     assert manager.start()['state'] == 'STATION_READY'
     manager.servo.robot.assert_called_once()
     manager.node.ptp_action.send_goal_async.assert_not_called()
+
+
+def test_discovery_timeout_discards_cached_camera_identity(tmp_path):
+    manager, _ = station(tmp_path)
+    client = Mock(srv_name='/camera/get_device_info', service_is_ready=Mock(return_value=True))
+    expired = Future()
+    manager.camera_info = (time.monotonic(), {'serial': 'prior camera'})
+    manager.pending['camera'] = (time.monotonic() - 3., expired)
+    with pytest.raises(SafeStop, match='timed out.*get_device_info'):
+        manager._poll_call('camera', client, object())
+    assert manager.camera_info is None
+    assert expired.cancelled()
+    client.remove_pending_request.assert_called_once_with(expired)
+    pending = Future()
+    client.call_async.return_value = pending
+    assert manager._poll_call('camera', client, object()) is None
+    pending.set_result('new camera info')
+    assert manager._poll_call('camera', client, object()) == 'new camera info'
+
+
+def test_commissioning_save_requires_plan_and_reviewed_pose(tmp_path):
+    manager, profile = station(tmp_path)
+    manager.servo.active = False
+    manager.node._operation_is_active = lambda: False
+    profile.update(binding={'joint_limits': {}}, probes=[], reference_pose=None)
+    manager.plan = Mock(side_effect=lambda _: dict(profile))
+    attest = dict(save=True, workspace_verified=True, stop_verified=True,
+                  mount_verified=True, observation_verified=True)
+    with pytest.raises(SafeStop, match='Run the plan check again'):
+        manager._commission(attest)
+    review = manager._commission({})
+    assert not manager.profile.path.exists()
+    changed = [200.5, 0., 130., 0.]
+    manager.plan.side_effect = lambda _: dict(profile, observation_poses=[changed])
+    with pytest.raises(SafeStop, match='pose or inputs changed'):
+        manager._commission(dict(attest, review_token=review['review_token']))
+    assert not manager.profile.path.exists()
+    manager.plan.side_effect = lambda _: dict(profile)
+    saved = manager._commission(dict(attest, review_token=review['review_token']))
+    assert saved['saved']
+    assert manager.profile.load()['observation_poses'] == profile['observation_poses']
+    with pytest.raises(SafeStop, match='Run the plan check again'):
+        manager._commission(dict(attest, review_token=review['review_token']))
+
+
+def test_inspection_commissions_measured_envelope_without_workspace_yaml(tmp_path):
+    manager, profile = station(tmp_path)
+    n = manager.node
+    n.auto_center_only = True
+    n.hardware_interlock_topic = ''
+    n._safety = lambda: SimpleNamespace(config=SimpleNamespace(allow_real_motion=False))
+    n._operation_is_active = lambda: False
+    manager.binding.update(tool='suction_cup', rail='false', workspace_guard=None, joint_limits={})
+    pose = np.array(profile['observation_poses'][0])
+    manager.servo.active = False
+    manager.servo.robot = Mock(return_value=(pose, time.monotonic()))
+    manager.servo.packet = Mock(return_value={})
+    manager.servo.target_candidates = Mock(return_value=[{}])
+    manager.servo.validator = Mock()
+    n._wait_for_future = lambda *args: SimpleNamespace(is_valid=True)
+    manager._stationary_commissioning_pose = Mock(return_value=pose)
+    n.ptp_action = Mock()
+    inputs = {**profile['motion'], 'center_allow_rgb_only': True, 'evidence': 'test fixture'}
+
+    with pytest.raises(SafeStop, match='Commission'):
+        manager.resolve_profile()
+    review = manager._commission(inputs)
+    assert len(review['probes']) == 2
+    assert not manager.profile.path.exists()
+    attestation = dict(save=True, workspace_verified=True, stop_verified=True, mount_verified=True,
+                       observation_verified=True, review_token=review['review_token'])
+    with pytest.raises(ValueError, match='physical hardware interlock'):
+        manager._commission({**inputs, **attestation})
+    assert manager._commission({**inputs, **attestation, 'interlock_verified': True})['saved']
+
+    reopened = AutoStation(n, manager.servo, manager.profile.path)
+    reopened.binding, reopened.graph_stamp = manager.binding, time.monotonic()
+    _, config, poses = reopened.resolve_profile()
+    assert poses[0].tolist() == pose.tolist()
+    assert config.free_volume_min_mm == inputs['free_volume_min_mm']
+    assert manager.servo.validator.call_async.call_count == 4
+    n.ptp_action.send_goal_async.assert_not_called()
+
+
+def test_configured_interlock_requires_a_fresh_clear_feedback_sample(tmp_path):
+    manager, _ = station(tmp_path)
+    n = manager.node
+    n.auto_center_only = True
+    n.hardware_interlock_topic = '/safety'
+    n.resolve_topic_name = lambda name: name
+    n.get_topic_names_and_types = lambda: [('/safety', ['std_msgs/msg/Bool'])]
+    n.get_publishers_info_by_topic = lambda name: [SimpleNamespace(topic_type='std_msgs/msg/Bool')]
+    for sample in (None, (False, time.monotonic()), (True, time.monotonic() - 5)):
+        n.hardware_interlock_sample = sample
+        with pytest.raises(SafeStop, match='open or its feedback is stale'):
+            manager.check_interlock()
+    n.hardware_interlock_sample = (True, time.monotonic())
+    manager.check_interlock()
